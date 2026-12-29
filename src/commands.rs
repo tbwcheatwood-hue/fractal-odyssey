@@ -3,8 +3,8 @@
 //! (`dispatch(ctx, AppCommand)`), which is implemented in `state::dispatch`.
 
 use crate::model::{
-    CameraPose, FormulaId, FractalParams, Lighting, Material, QualityPreset, RenderSettings,
-    SceneAnimation, ScenePreset,
+    AppSettings, CameraKey, CameraPose, FormulaId, FractalParams, Lighting, Material,
+    QualityPreset, RenderSettings, SceneAnimation, ScenePreset,
 };
 use crate::navigation::NavMode;
 
@@ -18,6 +18,8 @@ pub enum TimelineCommand {
     Scrub(f32),
     SetSpeed(f32),
     SetLoop(bool),
+    SetManualEdit(bool),
+    ReplaceSelectedKey(Box<CameraKey>),
     SelectKey(Option<usize>),
     CaptureKeyHere,
     UpdateSelectedFromCamera,
@@ -96,6 +98,8 @@ pub enum AppCommand {
         colors: [[f32; 3]; 6],
     },
     SetPaletteOffset(f32),
+    /// Validate and install app settings edited in the Settings or Camera UI.
+    SetSettings(Box<AppSettings>),
 
     // Timeline / cinematic journey
     Timeline(TimelineCommand),

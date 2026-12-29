@@ -19,15 +19,54 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Maximum width of the viewport image attached in VLM mode.
 pub const VISION_MAX_WIDTH: u32 = 768;
 
 /// Largest accepted HTTP timeout (seconds).
 pub const MAX_TIMEOUT_S: u64 = 600;
+
+/// Default chat request timeout (seconds).
+pub const DEFAULT_TIMEOUT_S: u64 = 120;
+
+/// Largest accepted HTTP response body (8 MiB).
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RAW_RESPONSE_BYTES: usize = MAX_RESPONSE_BYTES + 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Thread-safe cooperative cancellation handle for blocking AI requests.
+/// Clone it for the worker thread and call `cancel()` from the UI thread.
+#[derive(Clone, Debug, Default)]
+pub struct AiCancel {
+    flag: Arc<AtomicBool>,
+}
+
+impl AiCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+fn check_cancel(cancel: Option<&AiCancel>) -> Result<(), String> {
+    if cancel.is_some_and(AiCancel::is_cancelled) {
+        Err("AI request cancelled.".into())
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,7 +278,7 @@ fn authority_for_connect(host: &str, port: u16) -> String {
     }
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_chunked(mut data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
@@ -252,13 +291,137 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        if size > max_bytes || out.len().saturating_add(size) > max_bytes {
+            return Err(format!(
+                "Chunked HTTP response body is too large (limit {max_bytes} bytes)."
+            ));
+        }
+        let chunk_len = size.checked_add(2).ok_or("Chunk size is too large.")?;
+        if data.len() < chunk_len {
             return Err("Truncated chunked HTTP response.".into());
         }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[chunk_len..];
     }
     Ok(out)
+}
+
+fn header_content_length(head: &str) -> Result<Option<usize>, String> {
+    for line in head.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let trimmed = value.trim();
+                let len = trimmed
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid Content-Length header.".to_string())?;
+                return Ok(Some(len));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn header_is_chunked(head: &str) -> bool {
+    head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+fn connect_any(
+    addrs: &[SocketAddr],
+    label: &str,
+    connect_timeout: Duration,
+    cancel: Option<&AiCancel>,
+) -> Result<TcpStream, String> {
+    let mut last_err = None;
+    for addr in addrs {
+        check_cancel(cancel)?;
+        match TcpStream::connect_timeout(addr, connect_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    check_cancel(cancel)?;
+    match last_err {
+        Some(e) => Err(format!(
+            "Could not connect to {label} (tried {} address(es)). Is the local provider running? ({e})",
+            addrs.len()
+        )),
+        None => Err(format!("No address for {label}")),
+    }
+}
+
+fn read_http_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    cancel: Option<&AiCancel>,
+) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut header_end = None;
+    let mut content_length = None;
+    let mut chunked = false;
+    loop {
+        check_cancel(cancel)?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if pos > MAX_HEADER_BYTES {
+                            return Err("HTTP response headers are too large.".into());
+                        }
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        content_length = header_content_length(&head)?;
+                        chunked = header_is_chunked(&head);
+                        if let Some(len) = content_length {
+                            if len > MAX_RESPONSE_BYTES {
+                                return Err(format!(
+                                    "HTTP response body is too large ({len} bytes; limit {MAX_RESPONSE_BYTES} bytes)."
+                                ));
+                            }
+                        }
+                        header_end = Some(pos + 4);
+                    } else if raw.len() > MAX_HEADER_BYTES {
+                        return Err("HTTP response headers are too large.".into());
+                    }
+                }
+                if raw.len() > MAX_RAW_RESPONSE_BYTES {
+                    return Err(format!(
+                        "HTTP response is too large (limit {MAX_RESPONSE_BYTES} bytes)."
+                    ));
+                }
+                if let Some(end) = header_end {
+                    if !chunked {
+                        if let Some(len) = content_length {
+                            if raw.len() >= end.saturating_add(len) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                check_cancel(cancel)?;
+                if Instant::now() >= deadline {
+                    return Err("HTTP read timed out.".into());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("HTTP read failed: {e}")),
+        }
+    }
+    check_cancel(cancel)?;
+    if header_end.is_none() {
+        return Err("Invalid HTTP response from local provider.".into());
+    }
+    Ok(raw)
 }
 
 /// Optional API key header value. Empty/whitespace keys return `None`; CR/LF
@@ -309,22 +472,20 @@ fn http_request_with(
     body: Option<&str>,
     timeout_s: u64,
     api_key: &str,
+    cancel: Option<&AiCancel>,
 ) -> Result<String, String> {
+    check_cancel(cancel)?;
     let (host, port, path) = split_url(url)?;
     let addr_str = authority_for_connect(&host, port);
     let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&addr_str)
         .map_err(|e| format!("Cannot resolve {addr_str}: {e}"))?
         .collect();
-    let addr = addrs
-        .first()
-        .copied()
-        .ok_or_else(|| format!("No address for {addr_str}"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_millis(700)).map_err(|e| {
-            format!("Could not connect to {addr_str}. Is the local provider running? ({e})")
-        })?;
+    if addrs.is_empty() {
+        return Err(format!("No address for {addr_str}"));
+    }
+    let mut stream = connect_any(&addrs, &addr_str, CONNECT_TIMEOUT, cancel)?;
     let timeout = clamp_timeout_s(timeout_s);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout)));
+    let _ = stream.set_read_timeout(Some(POLL_INTERVAL));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let body_bytes = body.unwrap_or("").as_bytes();
     let content_length = if body.is_some() {
@@ -337,13 +498,13 @@ fn http_request_with(
     if body.is_some() {
         req_bytes.extend_from_slice(body_bytes);
     }
+    check_cancel(cancel)?;
     stream
         .write_all(&req_bytes)
         .map_err(|e| format!("HTTP write failed: {e}"))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("HTTP read failed: {e}"))?;
+    check_cancel(cancel)?;
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let raw = read_http_response(&mut stream, deadline, cancel)?;
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -355,15 +516,19 @@ fn http_request_with(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let chunked = head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked");
+    let chunked = header_is_chunked(&head);
     let body_raw = &raw[split + 4..];
     let body_bytes = if chunked {
-        decode_chunked(body_raw).unwrap_or_else(|_| body_raw.to_vec())
+        decode_chunked(body_raw, MAX_RESPONSE_BYTES)?
     } else {
+        if body_raw.len() > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTP response body is too large (limit {MAX_RESPONSE_BYTES} bytes)."
+            ));
+        }
         body_raw.to_vec()
     };
+    check_cancel(cancel)?;
     let text = String::from_utf8_lossy(&body_bytes).to_string();
     if !(200..300).contains(&status) {
         return Err(format!(
@@ -447,11 +612,23 @@ pub fn fetch_models_with_config(
     api_key: &str,
     timeout_s: u64,
 ) -> Result<Vec<String>, String> {
+    fetch_models_with_config_cancel(provider, base_url, api_key, timeout_s, None)
+}
+
+/// Fetch model identifiers with timeout, optional API key and cancellation.
+pub fn fetch_models_with_config_cancel(
+    provider: AiProvider,
+    base_url: &str,
+    api_key: &str,
+    timeout_s: u64,
+    cancel: Option<&AiCancel>,
+) -> Result<Vec<String>, String> {
+    check_cancel(cancel)?;
     let timeout = clamp_timeout_s(timeout_s).min(30);
     match provider {
         AiProvider::LmStudio => {
             let url = models_url(provider, base_url);
-            let text = http_request_with("GET", &url, None, timeout, api_key)?;
+            let text = http_request_with("GET", &url, None, timeout, api_key, cancel)?;
             let v: Value =
                 serde_json::from_str(&text).map_err(|e| format!("Invalid model list JSON: {e}"))?;
             let list = parse_model_list(&v);
@@ -463,7 +640,7 @@ pub fn fetch_models_with_config(
         }
         AiProvider::Ollama => {
             let native = models_url(provider, base_url);
-            match http_request_with("GET", &native, None, timeout, api_key) {
+            match http_request_with("GET", &native, None, timeout, api_key, cancel) {
                 Ok(text) => {
                     let v: Value = serde_json::from_str(&text)
                         .map_err(|e| format!("Invalid model list JSON: {e}"))?;
@@ -475,10 +652,13 @@ pub fn fetch_models_with_config(
                     }
                 }
                 Err(native_err) => {
+                    if cancel.is_some_and(AiCancel::is_cancelled) {
+                        return Err("AI request cancelled.".into());
+                    }
                     // Fall back to the OpenAI-compatible endpoint when the
                     // server exposes only /v1/models (some Ollama proxies).
                     let fallback = format!("{}/models", openai_base(base_url));
-                    match http_request_with("GET", &fallback, None, timeout, api_key) {
+                    match http_request_with("GET", &fallback, None, timeout, api_key, cancel) {
                         Ok(text) => {
                             let v: Value = serde_json::from_str(&text)
                                 .map_err(|e| format!("Invalid model list JSON: {e}"))?;
@@ -489,7 +669,13 @@ pub fn fetch_models_with_config(
                                 Ok(list)
                             }
                         }
-                        Err(_) => Err(native_err),
+                        Err(_) => {
+                            if cancel.is_some_and(AiCancel::is_cancelled) {
+                                Err("AI request cancelled.".into())
+                            } else {
+                                Err(native_err)
+                            }
+                        }
                     }
                 }
             }
@@ -501,6 +687,15 @@ pub fn fetch_models_with_config(
 /// 8-second timeout). Kept for compatibility with existing callers/tests.
 pub fn fetch_models(provider: AiProvider, base_url: &str) -> Result<Vec<String>, String> {
     fetch_models_with_config(provider, base_url, "", 8)
+}
+
+/// Fetch model identifiers with cancellation support.
+pub fn fetch_models_cancel(
+    provider: AiProvider,
+    base_url: &str,
+    cancel: Option<&AiCancel>,
+) -> Result<Vec<String>, String> {
+    fetch_models_with_config_cancel(provider, base_url, "", 8, cancel)
 }
 
 fn system_prompt(task: AiTask, has_vision: bool) -> String {
@@ -583,7 +778,7 @@ impl AiRequest {
             task,
             scene,
             api_key: String::new(),
-            timeout_s: 60,
+            timeout_s: DEFAULT_TIMEOUT_S,
             vision_png: None,
         }
     }
@@ -718,6 +913,16 @@ fn extract_chat_content(provider: AiProvider, parsed: &Value) -> String {
 /// Run one artistic-director request and convert its answer to a validated proposal.
 /// This blocks; call it from a worker thread.
 pub fn request_proposal(req: &AiRequest) -> Result<AiProposal, String> {
+    request_proposal_with_cancel(req, None)
+}
+
+/// Run one artistic-director request with cooperative cancellation.
+/// This blocks; call it from a worker thread.
+pub fn request_proposal_with_cancel(
+    req: &AiRequest,
+    cancel: Option<&AiCancel>,
+) -> Result<AiProposal, String> {
+    check_cancel(cancel)?;
     let current = json!({
         "name": req.scene.name,
         "description": req.scene.description,
@@ -756,7 +961,9 @@ pub fn request_proposal(req: &AiRequest) -> Result<AiProposal, String> {
         Some(&body.to_string()),
         clamp_timeout_s(req.timeout_s),
         &req.api_key,
+        cancel,
     )?;
+    check_cancel(cancel)?;
     let parsed: Value = serde_json::from_str(&response)
         .map_err(|e| format!("Invalid response JSON from provider: {e}"))?;
     let content = extract_chat_content(req.provider, &parsed);
@@ -767,6 +974,7 @@ pub fn request_proposal(req: &AiRequest) -> Result<AiProposal, String> {
             .unwrap_or("The model returned an empty message.");
         return Err(format!("Provider error: {err}"));
     }
+    check_cancel(cancel)?;
     parse_content(req, &content)
 }
 
@@ -1423,6 +1631,44 @@ mod tests {
         assert_eq!(clamp_timeout_s(0), 1);
         assert_eq!(clamp_timeout_s(60), 60);
         assert_eq!(clamp_timeout_s(9999), MAX_TIMEOUT_S);
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_oversized_chunks() {
+        let data = b"10\r\n0123456789abcdef\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(data, 16).unwrap(), b"0123456789abcdef");
+        let err = decode_chunked(data, 15).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let huge = b"800001\r\n";
+        let err = decode_chunked(huge, MAX_RESPONSE_BYTES).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn cancellation_handle_is_shared_between_clones() {
+        let cancel = AiCancel::new();
+        let clone = cancel.clone();
+        assert!(!cancel.is_cancelled());
+        clone.cancel();
+        assert!(cancel.is_cancelled());
+        assert!(check_cancel(Some(&cancel))
+            .unwrap_err()
+            .contains("cancelled"));
+    }
+
+    #[test]
+    fn connect_any_falls_back_to_next_resolved_address() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad = dead.local_addr().unwrap();
+        drop(dead);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let stream = connect_any(&[bad, good], "test", Duration::from_millis(150), None);
+        assert!(stream.is_ok(), "fallback should reach second address");
+        handle.join().unwrap();
     }
 
     #[test]

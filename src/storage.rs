@@ -2,7 +2,79 @@
 
 use crate::model::{parse_scene_json, Project, SceneFile, ScenePreset};
 use crate::state::document::{SceneDocument, SCENE_DOCUMENT_SCHEMA_VERSION, SCENE_SCHEMA_VERSION};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `text` to a unique temporary file in the same directory, flush and
+/// sync it, then atomically rename it over `path`. Removes the temporary file
+/// if any step fails.
+fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "file".to_string());
+    let pid = std::process::id();
+    let mut tmp = None;
+    for _ in 0..1000u32 {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.{pid}.{n}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("Could not create {}: {e}", candidate.display()));
+            }
+        }
+    }
+    let Some((tmp_path, mut file)) = tmp else {
+        return Err(format!(
+            "Could not find an unused temporary file name for {}",
+            path.display()
+        ));
+    };
+    let write_result = (|| -> Result<(), String> {
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("Could not write {}: {e}", tmp_path.display()))?;
+        file.flush()
+            .map_err(|e| format!("Could not flush {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Could not sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Could not replace {}: {e}", path.display()));
+    }
+    // Best-effort directory sync for crash durability; not all filesystems
+    // support fsync on directories, so ignore errors here.
+    if let Ok(dir_file) = std::fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
 
 /// Root data folder. Override with FRACTAL_ODYSSEY_HOME for portable installs.
 pub fn data_dir() -> PathBuf {
@@ -76,19 +148,77 @@ pub fn find_thumbnail(world_id: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn load_project() -> (Project, Vec<String>, Option<String>) {
-    let path = project_path();
+/// Path for a unique backup of an unparseable project file, for example
+/// `project.corrupt-1767000000000.json.bak`.
+fn corrupt_backup_path(path: &Path) -> Option<PathBuf> {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "project".to_string());
+    let ext = path.extension().map(|s| s.to_string_lossy().into_owned());
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for n in 0..1000u32 {
+        let suffix = if n == 0 {
+            format!("{millis}")
+        } else {
+            format!("{millis}-{n}")
+        };
+        let name = match &ext {
+            Some(ext) if !ext.is_empty() => format!("{stem}.corrupt-{suffix}.{ext}.bak"),
+            _ => format!("{stem}.corrupt-{suffix}.bak"),
+        };
+        let candidate = path.with_file_name(name);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Move (or copy) an unparseable project file out of the way before a save
+/// can replace it. Returns the backup path. Never overwrites an existing file.
+fn preserve_corrupt_project(path: &Path) -> Result<PathBuf, String> {
+    let backup = corrupt_backup_path(path)
+        .ok_or_else(|| "could not find an unused backup file name".to_string())?;
+    match std::fs::rename(path, &backup) {
+        Ok(()) => Ok(backup),
+        Err(rename_err) => {
+            std::fs::copy(path, &backup).map_err(|copy_err| {
+                format!(
+                    "could not move ({rename_err}) or copy ({copy_err}) to {}",
+                    backup.display()
+                )
+            })?;
+            let _ = std::fs::remove_file(path);
+            Ok(backup)
+        }
+    }
+}
+
+fn load_project_at(path: &Path) -> (Project, Vec<String>, Option<String>) {
     if !path.is_file() {
         return (Project::default(), Vec::new(), None);
     }
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Project>(&text) {
             Ok(mut project) => {
                 let fixes = project.validate();
                 (project, fixes, None)
             }
             Err(e) => {
-                let err = format!("Project file could not be parsed ({e}). Started with a fresh project; the old file was left untouched.");
+                let err = match preserve_corrupt_project(path) {
+                    Ok(backup) => format!(
+                        "Project file could not be parsed ({e}). Started with a fresh project. The corrupt file was backed up to {}.",
+                        backup.display()
+                    ),
+                    Err(backup_err) => format!(
+                        "Project file could not be parsed ({e}). Started with a fresh project. Could not back up the corrupt file ({backup_err}); autosave will not overwrite it until a backup can be made."
+                    ),
+                };
                 (Project::default(), Vec::new(), Some(err))
             }
         },
@@ -100,33 +230,112 @@ pub fn load_project() -> (Project, Vec<String>, Option<String>) {
     }
 }
 
-pub fn save_project(project: &Project) -> Result<PathBuf, String> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    let path = project_path();
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(project)
-        .map_err(|e| format!("Could not serialize project: {e}"))?;
-    std::fs::write(&tmp, text).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("Could not replace {}: {e}", path.display()))?;
-    Ok(path)
+pub fn load_project() -> (Project, Vec<String>, Option<String>) {
+    load_project_at(&project_path())
 }
 
-pub fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+fn save_project_at(path: &Path, project: &Project) -> Result<PathBuf, String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+
+    if path.is_file() {
+        let existing = std::fs::read(path)
+            .map_err(|e| format!("Refusing to overwrite unreadable {}: {e}", path.display()))?;
+        if serde_json::from_slice::<Project>(&existing).is_ok() {
+            let backup = path.with_extension("json.bak");
+            std::fs::copy(path, &backup).map_err(|e| {
+                format!(
+                    "Could not back up {} to {}: {e}",
+                    path.display(),
+                    backup.display()
+                )
+            })?;
+        } else {
+            preserve_corrupt_project(path)?;
         }
     }
-    std::fs::write(path, text).map_err(|e| format!("Could not write {}: {e}", path.display()))
+
+    let text = serde_json::to_string_pretty(project)
+        .map_err(|e| format!("Could not serialize project: {e}"))?;
+    atomic_write_text(path, &text)?;
+    Ok(path.to_path_buf())
+}
+
+pub fn save_project(project: &Project) -> Result<PathBuf, String> {
+    save_project_at(&project_path(), project)
+}
+
+/// Atomically write text using a unique temporary file, fsync and rename.
+pub fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
+    atomic_write_text(path, text)
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
+
+    #[test]
+    fn corrupt_project_is_backed_up_before_save_and_valid_saves_rotate_backup() {
+        let dir = std::env::temp_dir().join(format!("fo-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.json");
+        std::fs::write(&path, "{ definitely not json").unwrap();
+
+        let (_project, _fixes, err) = load_project_at(&path);
+        assert!(err.as_deref().is_some_and(|e| e.contains("backed up")));
+        assert!(!path.exists(), "corrupt file must be moved to its backup");
+        let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                name.starts_with("project.corrupt-") && name.ends_with(".json.bak")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            "{ definitely not json"
+        );
+
+        let project = Project::default();
+        save_project_at(&path, &project).unwrap();
+        save_project_at(&path, &project).unwrap();
+        assert!(path.is_file());
+        let rotating = path.with_extension("json.bak");
+        assert!(rotating.is_file(), "valid saves must keep project.json.bak");
+        assert!(
+            serde_json::from_str::<Project>(&std::fs::read_to_string(rotating).unwrap()).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("fo-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.json");
+        write_text_atomic(&path, "first").unwrap();
+        write_text_atomic(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let doc = SceneDocument::from_scene(ScenePreset::default());
+        save_scene_document(&path, &doc).unwrap();
+        assert!(parse_scene_document(&std::fs::read_to_string(&path).unwrap()).is_ok());
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "temporary files left behind: {temps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn project_round_trips_through_json() {
@@ -257,17 +466,7 @@ pub fn load_scene_document(path: &Path) -> Result<SceneDocument, String> {
 /// Save a scene document as JSON (atomic replace via a temporary file).
 pub fn save_scene_document(path: &Path, doc: &SceneDocument) -> Result<(), String> {
     let text = scene_document_to_json(doc)?;
-    let tmp = path.with_extension("json.tmp");
-    if let Some(parent) = tmp.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-        }
-    }
-    std::fs::write(&tmp, text).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("Could not replace {}: {e}", path.display()))?;
-    Ok(())
+    atomic_write_text(path, &text)
 }
 
 #[cfg(test)]

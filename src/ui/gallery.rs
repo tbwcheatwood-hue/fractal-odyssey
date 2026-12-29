@@ -17,7 +17,7 @@ impl FractalOdysseyApp {
         if let Some(tex) = self.gallery_tex.get(id) {
             ui.add(egui::Image::new((tex.id(), size)));
         } else {
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
             let p = ui.painter();
             p.rect_filled(
                 rect,
@@ -47,6 +47,9 @@ impl FractalOdysseyApp {
                 egui::FontId::new(12.0, egui::FontFamily::Proportional),
                 C_DIM,
             );
+            if let Some(err) = self.gallery_errors.get(id) {
+                response.on_hover_text(err);
+            }
         }
     }
 
@@ -103,7 +106,7 @@ impl FractalOdysseyApp {
                 egui::ScrollArea::vertical().id_salt("gallery_scroll").auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("gallery_grid").num_columns(cols).spacing([12.0, 12.0]).show(ui, |ui| {
                         for (n, w) in entries.iter().enumerate() {
-                            self.ensure_thumbnail(ctx, &w.id, &w.scene, &w.scene.camera);
+                            self.ensure_thumbnail(&w.id, &w.scene, &w.scene.camera);
                             let selected = self.active_world_id == w.id;
                             let frame = egui::Frame::default()
                                 .fill(if selected { C_CARD_HI } else { C_CARD })
@@ -183,7 +186,7 @@ impl FractalOdysseyApp {
                     egui::Grid::new("two_d_grid").num_columns(cols).spacing([12.0, 12.0]).show(ui, |ui| {
                         for (i, s) in scenes.iter().enumerate() {
                             let tid = format!("2d-{}", s.id);
-                            self.ensure_thumbnail(ctx, &tid, s, &s.camera);
+                            self.ensure_thumbnail(&tid, s, &s.camera);
                             card_frame().show(ui, |ui| {
                                 ui.set_width(card_w);
                                 ui.vertical(|ui| {

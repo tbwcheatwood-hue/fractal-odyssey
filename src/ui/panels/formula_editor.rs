@@ -26,9 +26,7 @@ fn editor_id() -> Id {
 /// The stored custom formula is the wrapped WGSL module. Recover the user's
 /// snippet for re-editing when the standard template marker is present.
 fn snippet_from_wrapped(wrapped: &str) -> Option<String> {
-    wrapped
-        .split_once("\n\n// ---- standard FRACTAL ODYSSEY custom formula template ----")
-        .map(|(snippet, _)| snippet.to_string())
+    crate::shaders::custom_snippet_from_wrapped(wrapped).map(str::to_string)
 }
 
 impl FractalOdysseyApp {

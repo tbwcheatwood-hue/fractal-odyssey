@@ -125,6 +125,11 @@ fn color_2d_n(z: vec2<f32>, c: vec2<f32>, smooth_i: f32, inside: bool, id: u32, 
 fn finish_2d(uv: vec2<f32>, color_in: vec3<f32>) -> vec4<f32> {
     let v = uv - vec2<f32>(0.5);
     let vig = 1.0 - dot(v, v) * u.post0.w * 0.9;
-    let color = color_in * max(vig, 0.0);
+    var color = color_in * max(vig, 0.0);
+    // Same finite guard as the 3D path: NaN/Inf or huge values fall back to a
+    // dark background before accumulation.
+    if (!(color.x >= 0.0 && color.y >= 0.0 && color.z >= 0.0) || any(color > vec3<f32>(1.0e6))) {
+        color = vec3<f32>(0.02, 0.025, 0.04);
+    }
     return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(80.0)), 8.0);
 }

@@ -101,7 +101,7 @@ impl FractalOdysseyApp {
                             ui.add_space(6.0);
                             section(ui, "PERFORMANCE & HONEST LIMITS");
                             ui.label("Eco, Balanced, Ultra and Cinematic change step budgets, iteration counts, shadows, reflection, fog steps and accumulated samples. While you fly, resolution and step budgets drop; when the camera rests, progressive samples accumulate to the full target.");
-                            ui.label("The HUD shows measured frame rate and frame time from the app loop, plus current accumulation progress. The first launch compiles shaders (a few seconds on a cold driver cache); pipeline cache data is saved locally to speed later starts where the driver supports it.");
+                            ui.label("The HUD shows measured frame rate and frame time from the app loop, plus current accumulation progress. The first launch compiles shaders (a few seconds on a cold driver cache); compiled pipelines stay cached in memory while the app runs.");
                             ui.label("All 3D formulas here are real distance estimators, but some are not exact bounds. Collision avoidance and precision warnings are safeguards, not guarantees. Very deep detail and extreme coordinates eventually meet float32 limits; R and 'Reset world' are always available.");
                             ui.label("2D zoom is float32; beyond about 2^11, detail degrades. Multi-precision 2D, path-traced global illumination, audio and Windows/macOS builds are not part of this tested Linux release.");
                             ui.add_space(6.0);
@@ -131,16 +131,20 @@ impl FractalOdysseyApp {
                 });
             });
         if go_start {
-            self.settings.tutorial_seen = true;
-            self.project_dirty = true;
+            let mut settings = self.settings.clone();
+            settings.tutorial_seen = true;
+            let cmd_ctx = ctx.clone();
+            self.dispatch(&cmd_ctx, AppCommand::SetSettings(Box::new(settings)));
             self.save_project_now();
             self.modal = Modal::None;
             self.toast("Welcome to FRACTAL ODYSSEY. Press F2 to capture the mouse, or pick a world and fly with WASD.");
             return;
         }
         if !open {
-            self.settings.tutorial_seen = true;
-            self.project_dirty = true;
+            let mut settings = self.settings.clone();
+            settings.tutorial_seen = true;
+            let cmd_ctx = ctx.clone();
+            self.dispatch(&cmd_ctx, AppCommand::SetSettings(Box::new(settings)));
             self.close_modal();
         }
     }

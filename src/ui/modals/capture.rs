@@ -12,6 +12,18 @@ impl FractalOdysseyApp {
         let mut open = true;
         let mut start = false;
         let mut browse = false;
+        let export_device_before = self.settings.export_device;
+        let before_capture = (
+            self.cap_width,
+            self.cap_height,
+            self.cap_samples,
+            self.cap_ss,
+            self.cap_fps,
+            self.cap_duration,
+            self.cap_tile_size,
+            self.cap_motion_blur,
+            self.settings.export_device,
+        );
         egui::Window::new(RichText::new("Capture Studio").family(display_font()).color(C_GOLD))
             .id(Id::new("capture_window"))
             .open(&mut open)
@@ -80,6 +92,19 @@ impl FractalOdysseyApp {
                             }
                         });
                         ui.end_row();
+                        if self.capture_kind == CaptureKind::Still {
+                            ui.label(RichText::new("Tile size").size(12.5).color(C_DIM));
+                            ui.add(
+                                egui::DragValue::new(&mut self.cap_tile_size)
+                                    .range(
+                                        crate::pipeline_contract::MIN_EXPORT_TILE
+                                            ..=crate::pipeline_contract::MAX_EXPORT_TILE,
+                                    )
+                                    .speed(32.0)
+                                    .suffix(" px"),
+                            );
+                            ui.end_row();
+                        }
                         if is_motion {
                             ui.label(RichText::new("Frame rate").size(12.5).color(C_DIM));
                             ui.add(egui::Slider::new(&mut self.cap_fps, 1..=60).suffix(" fps"));
@@ -87,9 +112,18 @@ impl FractalOdysseyApp {
                             ui.label(RichText::new("Duration").size(12.5).color(C_DIM));
                             ui.add(egui::Slider::new(&mut self.cap_duration, 1.0..=30.0).suffix(" s").max_decimals(1));
                             ui.end_row();
+                            ui.label(RichText::new("Motion blur").size(12.5).color(C_DIM));
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.cap_motion_blur,
+                                    1..=crate::pipeline_contract::MAX_MOTION_BLUR_SUBFRAMES,
+                                )
+                                .suffix(" sub-frames"),
+                            );
+                            ui.end_row();
                         }
                     });
-                    dim(ui, "Stills render in 512 px tiles on the selected export GPU. Samples accumulate per pixel and SSAA supersamples each tile before downsampling. Higher values take longer; the current Quality preset still sets the step, iteration and shading budgets.");
+                    dim(ui, "Stills render in tiles on the selected export GPU. Samples accumulate per pixel and SSAA supersamples each tile before downsampling. Higher values take longer; the current Quality preset still sets the step, iteration and shading budgets.");
                     if is_motion {
                         let frames = (self.cap_duration * self.cap_fps as f32).round().max(1.0) as u32;
                         let tw = self.cap_width.clamp(64, 8192);
@@ -174,8 +208,7 @@ impl FractalOdysseyApp {
                         {
                             start = true;
                         }
-                        if running {
-                            let job = self.active_export.as_ref().unwrap();
+                        if let Some(job) = self.active_export.as_ref().filter(|j| j.handle.is_some()) {
                             let paused = job.control.is_paused();
                             if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
                                 job.control.set_paused(!paused);
@@ -200,7 +233,7 @@ impl FractalOdysseyApp {
                         };
                         ui.add(egui::ProgressBar::new(snap.fraction.clamp(0.0, 1.0)).text(bar_text));
                         if self.capture_kind == CaptureKind::Still {
-                            let tile = crate::pipeline_contract::DEFAULT_EXPORT_TILE;
+                            let tile = job.control.tile_size();
                             let w = if snap.actual_width > 0 { snap.actual_width } else { self.cap_width };
                             let h = if snap.actual_height > 0 { snap.actual_height } else { self.cap_height };
                             let tx = w.max(1).div_ceil(tile);
@@ -225,7 +258,7 @@ impl FractalOdysseyApp {
                         if let Some(err) = &snap.error {
                             ui.label(RichText::new(format!("Error: {err}")).size(12.0).color(C_DANGER));
                         } else if snap.cancelled {
-                            ui.label(RichText::new("Cancelled. Partial files may remain at the output path.").size(12.0).color(C_WARN));
+                            ui.label(RichText::new("Cancelled. Partial output was cleaned up.").size(12.0).color(C_WARN));
                         } else if snap.done {
                             ui.label(RichText::new("Render finished. The file above was written and its real size is reported by the filesystem.").size(12.0).color(C_CYAN));
                         }
@@ -236,6 +269,27 @@ impl FractalOdysseyApp {
                     dim(ui, "Stills without SSAA and samples above 1 still run the full accumulation loop; every PNG is a genuine GPU render, not a viewport screenshot.");
                 });
             });
+        if self.settings.export_device != export_device_before {
+            self.dispatch(
+                ctx,
+                AppCommand::SetSettings(Box::new(self.settings.clone())),
+            );
+        }
+        if before_capture
+            != (
+                self.cap_width,
+                self.cap_height,
+                self.cap_samples,
+                self.cap_ss,
+                self.cap_fps,
+                self.cap_duration,
+                self.cap_tile_size,
+                self.cap_motion_blur,
+                self.settings.export_device,
+            )
+        {
+            self.project_dirty = true;
+        }
         if browse {
             self.browse_capture_path();
         }

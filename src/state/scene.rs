@@ -161,7 +161,6 @@ impl FractalOdysseyApp {
             .record((snap, self.base_iterations), &mut self.history_idx);
         self.last_content = self.content_view();
         self.edit_dirty_since = None;
-        self.sync_runtime_state();
     }
 
     pub(crate) fn record_before_action(&mut self) {
@@ -266,7 +265,6 @@ impl FractalOdysseyApp {
             &mut self.history_idx,
         );
         self.preset_morph = None;
-        self.sync_runtime_state();
         self.last_content = self.content_view();
         self.edit_dirty_since = None;
         self.favorite_name = String::new();
@@ -431,6 +429,8 @@ impl FractalOdysseyApp {
             self.gallery_tex.remove(id);
             self.thumb_requested.remove(id);
             self.gallery_failed.remove(id);
+            self.gallery_errors.remove(id);
+            self.refresh_world_cache();
             self.project_dirty = true;
             if self.active_world_id == id {
                 let first = self
@@ -534,6 +534,7 @@ impl FractalOdysseyApp {
             self.world_start_scene = self.scene.clone();
         }
         self.last_content = self.content_view();
+        self.refresh_world_cache();
         self.project_dirty = true;
         self.save_project_now();
         self.enqueue_thumbnail(&id, &world.scene, &world.scene.camera);

@@ -8,11 +8,14 @@ mod common;
 use base64::Engine as _;
 use fractal_odyssey::ai::{
     self, build_chat_body, clamp_timeout_s, encode_vision_png, fetch_models_with_config,
-    parse_model_list, request_proposal, vision_base64, vision_data_url, AiProvider, AiRequest,
-    AiTask, VISION_MAX_WIDTH,
+    parse_model_list, request_proposal, request_proposal_with_cancel, vision_base64,
+    vision_data_url, AiCancel, AiProvider, AiRequest, AiTask, MAX_RESPONSE_BYTES, VISION_MAX_WIDTH,
 };
 use fractal_odyssey::model::{FormulaId, ScenePreset};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
 
 fn scene() -> ScenePreset {
     let mut s = ScenePreset::default();
@@ -43,6 +46,21 @@ fn palette_proposal_json() -> String {
         ]
     })
     .to_string()
+}
+
+/// Serve one raw HTTP response and close the connection.
+fn spawn_raw_response(response: String) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw test server");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept raw test request");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
 }
 
 #[test]
@@ -403,6 +421,15 @@ fn timeout_clamping_and_provider_metadata_are_stable() {
     assert_eq!(clamp_timeout_s(45), 45);
     assert_eq!(clamp_timeout_s(u64::MAX), ai::MAX_TIMEOUT_S);
     assert_eq!(ai::MAX_TIMEOUT_S, 600);
+    assert_eq!(ai::DEFAULT_TIMEOUT_S, 120);
+    let default_req = AiRequest::new(
+        AiProvider::LmStudio,
+        "http://127.0.0.1:1234/v1",
+        "m",
+        AiTask::Palette,
+        scene(),
+    );
+    assert_eq!(default_req.timeout_s, ai::DEFAULT_TIMEOUT_S);
 
     assert!(AiProvider::LmStudio.is_openai_compatible());
     assert!(!AiProvider::Ollama.is_openai_compatible());
@@ -413,4 +440,81 @@ fn timeout_clamping_and_provider_metadata_are_stable() {
     assert_eq!(AiProvider::Ollama.default_base(), "http://127.0.0.1:11434");
     assert_eq!(AiTask::ALL.len(), 6);
     assert!(AiTask::ALL.iter().all(|t| !t.label().is_empty()));
+}
+
+#[test]
+fn oversized_content_length_is_rejected_before_the_body() {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        MAX_RESPONSE_BYTES + 1
+    );
+    let (base, handle) = spawn_raw_response(response);
+    let err = fetch_models_with_config(AiProvider::LmStudio, &format!("{base}/v1"), "", 2)
+        .expect_err("oversized Content-Length must fail");
+    assert!(err.contains("too large"), "unexpected error: {err}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn oversized_chunked_response_is_rejected() {
+    // 0x800001 is one byte above the 8 MiB body limit. The declared chunk size
+    // is rejected before waiting for the chunk data.
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n800001\r\n".to_string();
+    let (base, handle) = spawn_raw_response(response);
+    let err = fetch_models_with_config(AiProvider::LmStudio, &format!("{base}/v1"), "", 2)
+        .expect_err("oversized chunked body must fail");
+    assert!(err.contains("too large"), "unexpected error: {err}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn cancelled_request_stops_before_connecting_or_while_waiting() {
+    let cancel = AiCancel::new();
+    cancel.cancel();
+    let req = AiRequest::new(
+        AiProvider::LmStudio,
+        "http://127.0.0.1:9/v1",
+        "m",
+        AiTask::Palette,
+        scene(),
+    );
+    let err = request_proposal_with_cancel(&req, Some(&cancel))
+        .expect_err("pre-cancelled request must fail");
+    assert!(err.to_ascii_lowercase().contains("cancelled"), "{err}");
+
+    // Server accepts the request but never sends a response. Cancellation
+    // must wake the read loop at the next short poll interval.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow test server");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept slow request");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        std::thread::sleep(Duration::from_millis(800));
+    });
+    let req = AiRequest::new(
+        AiProvider::LmStudio,
+        format!("http://127.0.0.1:{port}/v1"),
+        "m",
+        AiTask::Palette,
+        scene(),
+    );
+    let cancel = AiCancel::new();
+    let cancel_worker = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        cancel_worker.cancel();
+    });
+    let started = Instant::now();
+    let err = request_proposal_with_cancel(&req, Some(&cancel))
+        .expect_err("in-flight cancellation must fail");
+    let elapsed = started.elapsed();
+    assert!(err.to_ascii_lowercase().contains("cancelled"), "{err}");
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "cancellation took {elapsed:?}"
+    );
+    canceller.join().unwrap();
+    handle.join().unwrap();
 }

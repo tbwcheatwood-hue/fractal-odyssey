@@ -20,7 +20,6 @@ src/
 │   ├── render.rs             Lighting, RenderSettings, QualityPreset/Profile, SceneAnimation
 │   ├── timeline.rs           Easing, CameraKey, evaluate_keys, apply_evaluated, Journey
 │   ├── history.rs            Bounded History<T> (80 entries) with top-entry coalescing
-│   ├── runtime.rs            RuntimeState (transient input/UI/GPU state, never serialized)
 │   ├── dispatch.rs           Single dispatch(ctx, AppCommand) implementation
 │   ├── scene.rs              Scene/world/history/bookmark/import-export/pointer handlers
 │   ├── playback.rs           Modes, flight input, global keys, timeline, recording
@@ -33,7 +32,7 @@ src/
 │   ├── panels/               inspector.rs, formula_editor.rs (custom WGSL window)
 │   └── modals/               settings.rs, capture.rs, ai_director.rs, tutorial.rs, extras.rs
 ├── shaders/                  Composable WGSL modules (see docs/shaders.md)
-├── gpu.rs                    Uniforms, live renderer, pipeline cache, egui-wgpu callback
+├── gpu.rs                    Uniforms, live renderer, in-memory pipeline cache, egui-wgpu callback
 ├── export.rs                 Independent tiled exporter, PNG metadata, FFmpeg bridge
 ├── fractal.rs                CPU reference DEs, double-float helpers
 ├── worlds.rs                 Palettes, RON world loading, user worlds, random worlds, morph, custom validation
@@ -49,12 +48,12 @@ scripts/optimize_media.sh     Optional WebP conversion + history-cleanup helper
 .github/workflows/            ci.yml, release.yml
 ```
 
-### Serialization boundary: SceneDocument vs RuntimeState
+### Serialization boundary: SceneDocument vs transient app state
 
 - **`SceneDocument`** (`state/document.rs`) is strictly serializable with `schema_version: u32` (current `SCENE_DOCUMENT_SCHEMA_VERSION = 2`): `scene: ScenePreset`, optional `preset_morph: PresetMorph`, optional `custom_formula: CustomFormulaRef`. It contains only plain data (no GPU handles, no pointer state) and survives JSON round trips. `validate()` clamps every nested value and drops empty morph/custom metadata.
 - **`WorldPreset`** is serializable with `id`, `name`, `blurb`, `tags`, `scene`, guided path metadata, `custom`/`favorite` flags and thumbnail path. Built-in files wrap it in `WorldPresetFile { schema_version: 1, world }`; 2D files use `ScenePresetFile { schema_version: 1, scene }`.
-- **`Project`** (`project.json`) stores app settings, custom worlds, journeys, bookmarks, last scene and last world id. Corrupt files are ignored with a message and safe defaults; invalid fields are clamped.
-- **`RuntimeState`** (`state/runtime.rs`) holds transient input/UI values (pointer capture, recenter warp flag, typing, fullscreen, UI hidden, hover). It is embedded in the app and never persisted. Some legacy app fields still exist alongside it and are synchronized by `sync_runtime_state()`; they are kept for compatibility and can be consolidated later.
+- **`Project`** (`project.json`) stores app settings, custom worlds, journeys, bookmarks, last scene and last world id. Corrupt files are moved to a unique `project.corrupt-<timestamp>.json.bak` before a save can replace them; valid saves keep a rotating `project.json.bak`; invalid fields are clamped.
+- Transient input/UI state (pointer capture, recenter warp flag, typing, fullscreen, UI hidden, open modal, gallery workers) lives directly in `FractalOdysseyApp` and is never persisted. There is no separate mirrored runtime shadow; settings and scene edits made in the UI are dispatched through `AppCommand` where they affect history, validation or dirty state.
 - **Storage** (`storage.rs`): `parse_scene_document`, `scene_document_to_json`, `load_scene_document`, `save_scene_document`; forward migration accepts current `SceneDocument`, the legacy `SceneFile` wrapper (`kind: "fractal-odyssey.scene"`), unwrapped `{ "scene": ... }` and a bare legacy `ScenePreset` (schema v1). Scene import/export and drag-and-drop use this path.
 
 ### Command bus
@@ -67,11 +66,11 @@ FractalOdysseyApp::dispatch(&mut self, ctx: &egui::Context, cmd: AppCommand)
 
 implemented in `state/dispatch.rs` with an exhaustive match over every variant. `TimelineCommand` covers play/pause, restart, time/scrub/speed/loop, key select/capture/update/delete, journeys, recording start/stop, reset path and `SetMorphTarget`.
 
-`AppCommand` covers history (`Undo`, `Redo`), navigation/camera (`SetMode`, `LookDelta`, `SetCamera`, `ResetCamera`, `Reset2DView`, bookmarks, `MarkSafePosition`, `ToggleGhostFlight`), worlds/presets (`LoadWorld`, `LoadScene`, `Preview2DScene`, `ResetWorld`, `SetQuality`, `SurpriseMe`, `SaveFavorite`, `DeleteCustomWorld`, `SetPresetMorph`, `ClearPresetMorph`), parameters (`SetFormula`, `SetFractal`, `SetMaterial`, `SetLighting`, `SetRender`, `SetSceneAnimation`, `SetPalette`, `SetPaletteOffset`), timeline, and AI/custom patches (`ApplyScenePatch`, `AiUndo`, `SetCustomFormula`, `ClearCustomFormula`).
+`AppCommand` covers history (`Undo`, `Redo`), navigation/camera (`SetMode`, `LookDelta`, `SetCamera`, `ResetCamera`, `Reset2DView`, bookmarks, `MarkSafePosition`, `ToggleGhostFlight`), worlds/presets (`LoadWorld`, `LoadScene`, `Preview2DScene`, `ResetWorld`, `SetQuality`, `SurpriseMe`, `SaveFavorite`, `DeleteCustomWorld`, `SetPresetMorph`, `ClearPresetMorph`), parameters/settings (`SetFormula`, `SetFractal`, `SetMaterial`, `SetLighting`, `SetRender`, `SetSceneAnimation`, `SetPalette`, `SetPaletteOffset`, `SetSettings`), timeline (`SetManualEdit`, `ReplaceSelectedKey`, plus playback/scrub/loop/keys/journeys/recording/morph), and AI/custom patches (`ApplyScenePatch`, `AiUndo`, `SetCustomFormula`, `ClearCustomFormula`).
 
-- World loads, mode/quality/formula changes, Surprise Me, favorites, bookmarks, resets, undo/redo, AI apply/undo, guided takeover, journey/timeline actions, morph controls and custom-formula apply are wired through `dispatch`.
-- Continuous slider edits still update scene fields in place under the 650 ms debounced history path (`record_before_action` / `push_history_now`) to keep drags smooth; they are not re-sent as commands on every frame.
-- A few dialog-driven flows (native Import/Export dialogs, Blend preview/apply, Capture "Start export", AI proposal application) call their existing state methods directly because `AppCommand` has no matching variants yet.
+- World loads, mode/quality/formula changes, Surprise Me, favorites, bookmarks, resets, undo/redo, AI apply/undo, guided takeover, journey/timeline actions, morph controls, inspector/settings/camera/animation edits, orbit/zoom/camera-pose changes and custom-formula apply are wired through `dispatch`.
+- Continuous slider edits update their panel immediately and dispatch one command after the widget pass, so validation, dirty state and the 650 ms debounced history path (`record_before_action` / `push_history_now`) stay centralized while drags remain smooth.
+- A few dialog-driven flows (native Import/Export dialogs, transient Blend preview, Capture "Start export", AI proposal application) call their existing state methods directly because they are either modal preview or file-dialog driven.
 - `ApplyScenePatch` validates the scene, pushes one history entry, installs it and shows the summary toast. `SetPresetMorph` looks up both worlds, calls `worlds::interpolate_presets`, applies the result atomically and records `preset_morph`; `ClearPresetMorph` clears it.
 - `History<T>` is bounded to 80 snapshots, trims old entries, drops redo branches on new records, ignores duplicate tops and supports `coalesce_top` for slider drags. Camera motion does not consume parameter history because history compares `ScenePreset::content_view()` (camera excluded).
 
@@ -96,11 +95,11 @@ implemented in `state/dispatch.rs` with an exhaustive match over every variant. 
 
 ## Persistence and data locations
 
-- Project file: `$FRACTAL_ODYSSEY_HOME/project.json` (atomic replace via temporary file). Loaded/validated on every start; corrupt JSON leaves the old file untouched and starts fresh with a notice.
-- Cached user thumbnails: `$FRACTAL_ODYSSEY_HOME/thumbnails/<world-id>.png`.
-- Shader pipeline cache (when supported): `$FRACTAL_ODYSSEY_HOME/pipeline.cache`.
+- Project file: `$FRACTAL_ODYSSEY_HOME/project.json` (atomic replace via a unique temporary file + fsync; rotating `project.json.bak`; corrupt files preserved as `project.corrupt-<timestamp>.json.bak` before replacement). Loaded/validated on every start.
+- Cached user thumbnails: `$FRACTAL_ODYSSEY_HOME/thumbnails/<world-id>.png` (decoded off the UI thread).
+- Shader pipelines are cached in memory for the running session only. Persisted `pipeline.cache` bytes are not loaded or written (the unsafe pipeline-cache API is not fed user-writable files).
 - Export default folder: `xdg-user-dir PICTURES`/`Fractal Odyssey`, fallback `$FRACTAL_ODYSSEY_HOME/exports`. F12 screenshots go there; Capture Studio remembers the last export directory.
-- Working scene edits and camera changes autosave after ~1.5 s of change; bookmarks, custom worlds, settings toggles and journeys save immediately. While a modal is open during recording/blend, autosave pauses as before.
+- Working scene edits and camera changes autosave after ~1.5 s of change on a coalescing background save worker; closing the app flushes the latest snapshot. While a modal is open during recording/blend, autosave pauses as before.
 - World edits, scene JSON via Import/Export, and PNG metadata use `SceneDocument`; old scene JSON files import through automatic forward migration.
 
 ### Environment variables
@@ -176,7 +175,7 @@ Capture options: `--out FILE.png` (PNG or JPEG stills), `--width N` (default 128
 ### Not fully verified end-to-end
 
 - In a running window: opening the Custom WGSL editor and rendering a custom snippet live (validation, wrapping and renderer wiring are tested/reviewed, but the tour does not open this window); drag-and-drop PNG/JSON import; VLM viewport screenshot capture; the **Reload User Worlds** menu action; motion-blur sub-frames via Capture Studio (default is 1; backend API and FFmpeg pipeline are tested); 8K tiled GPU stills (tile math and the default tiled worker still are verified, but no 8K image was rendered); individual NVENC/VAAPI/VideoToolbox encoder paths; AI proposal round-trip with a loaded local model and API-key-protected endpoints (mock-server tests only).
-- 2D deep zoom beyond f32 centre precision: the shader iterates in emulated double-float and the CPU reference matches f64 past single-precision zoom, but the camera centre is still stored as `f32` and its low parts (`u.misc.xy`) are not wired, so panning below f32 resolution near a boundary is limited.
+- 2D deep zoom stores the complex-plane centre as a double-float (`CameraPose.position` + `position_lo`, passed through `u.misc.xy`) and 2D pan/zoom maintains both parts; the shader, uniform builder and CPU reference are unit-tested past f32 precision.
 - Physical-device feel, pointer acceleration/DPI/multi-monitor/WM behaviour, native Wayland locked-pointer capture, focus-loss grab release (no window manager on Xvfb), free-flight roll/boost via physical keys (the tour injects keys at the egui layer), export on GPU adapter 1, Windows/macOS builds.
 - AgX tone mapping and chromatic aberration requested in the brief are not implemented; post-processing currently covers ACES tone mapping, bloom, DoF, grain, vignette and grading.
 

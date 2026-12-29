@@ -13,18 +13,6 @@ use eframe::egui;
 use std::time::Instant;
 
 impl FractalOdysseyApp {
-    /// Mirror transient fields into `RuntimeState`. Legacy fields remain the
-    /// source of truth until the UI wave switches to `runtime`.
-    pub(crate) fn sync_runtime_state(&mut self) {
-        self.runtime.pointer_locked = self.pointer_locked;
-        self.runtime.pointer_lock_confined = self.pointer_lock_confined;
-        self.runtime.look_warp_pending = self.look_warp_pending;
-        self.runtime.typing = self.typing_last_frame;
-        self.runtime.fullscreen = self.fullscreen;
-        self.runtime.ui_hidden = self.ui_hidden;
-        self.runtime.modal_open = self.modal != crate::app::Modal::None;
-    }
-
     /// Apply one command atomically. Invalid or unknown ids leave the state
     /// untouched and show a toast instead of panicking.
     pub fn dispatch(&mut self, ctx: &egui::Context, cmd: AppCommand) {
@@ -98,8 +86,13 @@ impl FractalOdysseyApp {
 
             AppCommand::SetFormula(f) => self.set_formula(f),
             AppCommand::SetFractal(params) => {
+                let iterations_changed = self.scene.fractal.iterations != params.iterations;
                 self.scene.fractal = *params;
                 self.scene.fractal.validate(self.scene.formula);
+                if iterations_changed {
+                    self.base_iterations = self.scene.fractal.iterations;
+                }
+                self.scene.palette_offset = 0.0;
                 self.note_parameter_edit();
             }
             AppCommand::SetMaterial(material) => {
@@ -135,6 +128,12 @@ impl FractalOdysseyApp {
             AppCommand::SetPaletteOffset(offset) => {
                 self.scene.palette_offset = crate::model::clamp_finite(offset, -64.0, 64.0, 0.0);
                 self.note_parameter_edit();
+            }
+            AppCommand::SetSettings(settings) => {
+                let mut settings = *settings;
+                settings.validate();
+                self.settings = settings;
+                self.project_dirty = true;
             }
 
             AppCommand::Timeline(t) => self.dispatch_timeline(ctx, t),
@@ -181,7 +180,6 @@ impl FractalOdysseyApp {
                 self.project_dirty = true;
             }
         }
-        self.sync_runtime_state();
     }
 
     /// Continuous parameter edit: validate already happened; mark the project
@@ -234,6 +232,29 @@ impl FractalOdysseyApp {
             TimelineCommand::SetLoop(looped) => {
                 self.timeline.looped = looped;
                 self.timeline_dirty();
+            }
+            TimelineCommand::SetManualEdit(manual) => {
+                self.timeline.manual_edit = manual;
+                if manual {
+                    self.timeline.playing = false;
+                    self.timeline.scene_base = self.scene.clone();
+                }
+            }
+            TimelineCommand::ReplaceSelectedKey(key) => {
+                let mut key = *key;
+                key.sanitize();
+                if let Some(slot) = self
+                    .timeline
+                    .selected
+                    .and_then(|i| self.timeline.keys.get_mut(i))
+                {
+                    *slot = key;
+                    let t = slot.t;
+                    if t > self.timeline.duration {
+                        self.timeline.duration = t;
+                    }
+                    self.timeline_dirty();
+                }
             }
             TimelineCommand::SelectKey(index) => {
                 self.timeline.selected = index.filter(|i| *i < self.timeline.keys.len());

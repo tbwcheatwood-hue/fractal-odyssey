@@ -608,6 +608,7 @@ impl FractalOdysseyApp {
                 if reload_worlds {
                     let _ = worlds::reload_user_worlds();
                     self.curated = worlds::all_worlds();
+                    self.refresh_world_cache();
                     let errs = worlds::user_world_errors();
                     if errs.is_empty() {
                         self.toast(format!(
@@ -811,9 +812,11 @@ impl FractalOdysseyApp {
                 let d = response.drag_delta();
                 let span = 3.2 / self.scene.fractal.zoom_2d.clamp(-2.0, 16.0).exp2();
                 let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
-                let p = &mut self.scene.camera.position;
-                p[0] = (p[0] - d.x * (span * aspect / rect.width().max(1.0))).clamp(-8.0, 8.0);
-                p[1] = (p[1] + d.y * (span / rect.height().max(1.0))).clamp(-8.0, 8.0);
+                let dx = -d.x * (span * aspect / rect.width().max(1.0));
+                let dy = d.y * (span / rect.height().max(1.0));
+                self.scene.camera.pan_2d(dx, dy);
+                self.scene.camera.position[0] = self.scene.camera.position[0].clamp(-8.0, 8.0);
+                self.scene.camera.position[1] = self.scene.camera.position[1].clamp(-8.0, 8.0);
             }
         } else if self.pointer_locked {
             // X11/XWayland uses a confined cursor: read cursor deltas and skip
@@ -891,7 +894,8 @@ impl FractalOdysseyApp {
                         let d = response.drag_delta();
                         self.orbit.orbit(d.x, d.y, self.settings.mouse_sensitivity);
                         let base = self.scene.camera.clone();
-                        self.scene.camera = self.orbit.pose(&base);
+                        let pose = self.orbit.pose(&base);
+                        self.dispatch(ctx, AppCommand::SetCamera(Box::new(pose)));
                     } else if response.dragged_by(egui::PointerButton::Secondary) {
                         let d = response.drag_delta();
                         if self.orbit.locked {
@@ -899,7 +903,8 @@ impl FractalOdysseyApp {
                         } else {
                             self.orbit.pan(d.x, d.y, self.settings.mouse_sensitivity);
                             let base = self.scene.camera.clone();
-                            self.scene.camera = self.orbit.pose(&base);
+                            let pose = self.orbit.pose(&base);
+                            self.dispatch(ctx, AppCommand::SetCamera(Box::new(pose)));
                         }
                     }
                     if response.double_clicked() {
@@ -930,20 +935,24 @@ impl FractalOdysseyApp {
             let s = scroll;
             if s.abs() > 0.001 {
                 if self.is_2d() {
-                    self.scene.fractal.zoom_2d = (self.scene.fractal.zoom_2d
+                    let mut fractal = self.scene.fractal.clone();
+                    fractal.zoom_2d = (fractal.zoom_2d
                         + s * if fine || coarse { 0.0007 } else { 0.0022 })
                     .clamp(-2.0, 16.0);
+                    self.dispatch(ctx, AppCommand::SetFractal(Box::new(fractal)));
                 } else {
                     match self.mode {
                         NavMode::FreeFlight | NavMode::PrecisionDive => {
-                            self.settings.base_speed =
-                                (self.settings.base_speed * (s * 0.0015).exp()).clamp(0.05, 30.0);
-                            self.project_dirty = true;
+                            let mut settings = self.settings.clone();
+                            settings.base_speed =
+                                (settings.base_speed * (s * 0.0015).exp()).clamp(0.05, 30.0);
+                            self.dispatch(ctx, AppCommand::SetSettings(Box::new(settings)));
                         }
                         NavMode::Orbit => {
                             self.orbit.zoom(s);
                             let base = self.scene.camera.clone();
-                            self.scene.camera = self.orbit.pose(&base);
+                            let pose = self.orbit.pose(&base);
+                            self.dispatch(ctx, AppCommand::SetCamera(Box::new(pose)));
                         }
                         NavMode::Guided => {
                             self.guided_speed =
@@ -952,9 +961,11 @@ impl FractalOdysseyApp {
                         NavMode::Cinematic => {
                             if self.timeline.keys.len() >= 2 {
                                 let dur = self.timeline.effective_duration();
-                                self.timeline.playing = false;
-                                self.timeline.time =
-                                    (self.timeline.time + s * 0.01).clamp(0.0, dur);
+                                let time = (self.timeline.time + s * 0.01).clamp(0.0, dur);
+                                self.dispatch(
+                                    ctx,
+                                    AppCommand::Timeline(TimelineCommand::SetTime(time)),
+                                );
                             }
                         }
                     }

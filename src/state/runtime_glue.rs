@@ -19,7 +19,7 @@ impl FractalOdysseyApp {
     // ------------------------------------------------------------------
     // Saving and renderer stats
     // ------------------------------------------------------------------
-    pub(crate) fn save_project_now(&mut self) {
+    fn prepare_project_save(&mut self) -> bool {
         self.settings.capture_resolution = [self.cap_width, self.cap_height];
         self.settings.capture_samples = self.cap_samples;
         self.settings.capture_supersample = self.cap_ss;
@@ -35,10 +35,28 @@ impl FractalOdysseyApp {
         );
         if self.recording.is_some() {
             self.project_dirty = true;
+            return false;
+        }
+        true
+    }
+
+    /// Queue the latest project snapshot on the coalescing save worker.
+    pub(crate) fn save_project_now(&mut self) {
+        if !self.prepare_project_save() {
             return;
         }
-        match storage::save_project(&self.project) {
-            Ok(_) => {
+        self.save_worker.schedule(self.project.clone());
+        self.project_dirty = false;
+        self.last_save = Instant::now();
+    }
+
+    /// Write the current project synchronously through the save worker.
+    pub(crate) fn flush_project_save(&mut self) {
+        if !self.prepare_project_save() {
+            return;
+        }
+        match self.save_worker.flush(self.project.clone()) {
+            Ok(()) => {
                 self.project_dirty = false;
                 self.last_save = Instant::now();
                 self.last_autosave_error = None;
@@ -52,61 +70,97 @@ impl FractalOdysseyApp {
         }
     }
 
-    pub(crate) fn collect_renderer_stats(&mut self, frame: &eframe::Frame, force_cache: bool) {
+    pub(crate) fn collect_renderer_stats(&mut self, frame: &eframe::Frame) {
         let Some(rs) = frame.wgpu_render_state() else {
             return;
         };
-        let mut map = rs.renderer.write();
-        let Some(lr) = map.callback_resources.get_mut::<LiveRenderer>() else {
-            return;
-        };
-        // Mirror the validated custom formula into the live renderer. The
-        // pipeline key includes its source hash, so a change resets accumulation.
-        let desired = self
-            .custom_formula
-            .as_ref()
-            .map(|cf| (crate::shaders::hash_source(&cf.source), cf.source.clone()));
-        let desired_hash = desired.as_ref().map(|(h, _)| *h);
-        if lr.custom_formula_hash() != desired_hash {
-            lr.set_custom_formula(desired.map(|(_, src)| src));
-        }
-        self.live_samples_now = lr.sample_index;
-        self.live_samples_target = lr.sample_count;
-        self.live_dispatch_ms = lr.last_dispatch_ms;
-        let due = force_cache || self.pipeline_saved_at.elapsed() > Duration::from_secs(6);
-        if due {
-            if let Some(data) = lr.cache_data() {
-                if !data.is_empty() && data.len() != self.last_pipeline_bytes {
-                    let path = storage::data_dir().join("pipeline.cache");
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::write(&path, &data).is_ok() {
-                        self.last_pipeline_bytes = data.len();
-                        self.pipeline_saved_at = Instant::now();
-                    }
-                } else if self.pipeline_saved_at.elapsed() > Duration::from_secs(6) {
-                    self.pipeline_saved_at = Instant::now();
+        let device_lost_reason;
+        let mut rejected_formula = None;
+        {
+            let mut map = rs.renderer.write();
+            let Some(lr) = map.callback_resources.get_mut::<LiveRenderer>() else {
+                return;
+            };
+            device_lost_reason = lr.take_device_lost();
+            // Mirror the validated custom formula into the live renderer. The
+            // pipeline key includes its source hash, so a change resets accumulation.
+            let desired = self
+                .custom_formula
+                .as_ref()
+                .map(|cf| (crate::shaders::hash_source(&cf.source), cf.source.clone()));
+            let desired_hash = desired.as_ref().map(|(h, _)| *h);
+            if lr.custom_formula_hash() != desired_hash {
+                if let Err(diags) = lr.set_custom_formula(desired.map(|(_, src)| src)) {
+                    rejected_formula = Some(
+                        diags
+                            .first()
+                            .map(|d| format!("line {}, column {}: {}", d.line, d.column, d.message))
+                            .unwrap_or_else(|| {
+                                "Custom WGSL failed the loop-cost check.".to_string()
+                            }),
+                    );
                 }
             }
+            self.live_samples_now = lr.sample_index;
+            self.live_samples_target = lr.sample_count;
+            self.live_dispatch_ms = lr.last_dispatch_ms;
         }
+        if let Some(reason) = rejected_formula {
+            if self.custom_formula.take().is_some() {
+                self.project_dirty = true;
+            }
+            self.toast(format!(
+                "Custom formula rejected ({reason}). Built-in formula is active."
+            ));
+        }
+        if let Some(reason) = device_lost_reason {
+            self.handle_device_lost(reason);
+        }
+    }
+
+    fn handle_device_lost(&mut self, reason: String) {
+        self.gpu_device_lost = true;
+        self.live_samples_target = self.live_samples_now;
+        let cleared = self.custom_formula.take().is_some();
+        if cleared {
+            self.project_dirty = true;
+        }
+        if self.settings.quality != crate::model::QualityPreset::Eco {
+            self.set_quality(crate::model::QualityPreset::Eco);
+            self.live_samples_target = self.live_samples_now;
+        }
+        let mut message = format!("Graphics device was lost ({reason}).");
+        if cleared {
+            message.push_str(" The custom formula was cleared.");
+        }
+        message.push_str(" Quality is set to Eco. Restart the app if rendering does not recover.");
+        self.toast(message);
     }
 
     // ------------------------------------------------------------------
     // Thumbnails
     // ------------------------------------------------------------------
-    pub(crate) fn load_thumb_texture(
+    pub(crate) fn queue_thumb_decode(&mut self, id: &str, path: &std::path::Path) {
+        if self.gallery_tex.contains_key(id) || self.thumb_requested.contains(id) {
+            return;
+        }
+        let job = (id.to_string(), path.to_path_buf());
+        if self.thumb_decode_tx.send(job).is_ok() {
+            self.thumb_requested.insert(id.to_string());
+        } else {
+            self.record_thumb_error(id, "The thumbnail decoder stopped.".into());
+        }
+    }
+
+    fn upload_thumb_texture(
         &mut self,
         ctx: &egui::Context,
         id: &str,
-        path: &std::path::Path,
-    ) -> bool {
-        let Ok(img) = image::open(path) else {
-            return false;
-        };
-        let rgba = img.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    ) {
+        let color = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
         let handle = ctx.load_texture(
             format!("gallery-thumb-{id}"),
             color,
@@ -114,7 +168,14 @@ impl FractalOdysseyApp {
         );
         self.gallery_tex.insert(id.to_string(), handle);
         self.gallery_failed.remove(id);
-        true
+        self.gallery_errors.remove(id);
+        self.thumb_requested.remove(id);
+    }
+
+    fn record_thumb_error(&mut self, id: &str, error: String) {
+        self.thumb_requested.remove(id);
+        self.gallery_failed.insert(id.to_string());
+        self.gallery_errors.insert(id.to_string(), error);
     }
 
     pub(crate) fn enqueue_thumbnail(&mut self, id: &str, scene: &ScenePreset, pose: &CameraPose) {
@@ -155,13 +216,7 @@ impl FractalOdysseyApp {
     }
 
     /// Load a cached/bundled thumbnail, or queue one render if it is missing.
-    pub(crate) fn ensure_thumbnail(
-        &mut self,
-        ctx: &egui::Context,
-        id: &str,
-        scene: &ScenePreset,
-        pose: &CameraPose,
-    ) {
+    pub(crate) fn ensure_thumbnail(&mut self, id: &str, scene: &ScenePreset, pose: &CameraPose) {
         if self.gallery_tex.contains_key(id)
             || self.gallery_failed.contains(id)
             || self.thumb_requested.contains(id)
@@ -169,9 +224,8 @@ impl FractalOdysseyApp {
             return;
         }
         if let Some(path) = storage::find_thumbnail(id) {
-            if self.load_thumb_texture(ctx, id, &path) {
-                return;
-            }
+            self.queue_thumb_decode(id, &path);
+            return;
         }
         self.enqueue_thumbnail(id, scene, pose);
     }
@@ -209,8 +263,11 @@ impl FractalOdysseyApp {
         let base = self.ai_base.clone();
         let key = self.ai_api_key.clone();
         let timeout = ai::clamp_timeout_s(self.ai_timeout_s).min(30);
+        let cancel = crate::ai::AiCancel::new();
+        self.ai_models_cancel = Some(cancel.clone());
         std::thread::spawn(move || {
-            let result = ai::fetch_models_with_config(provider, &base, &key, timeout);
+            let result =
+                ai::fetch_models_with_config_cancel(provider, &base, &key, timeout, Some(&cancel));
             let _ = tx.send(AiResult::Models(result));
         });
     }
@@ -244,10 +301,31 @@ impl FractalOdysseyApp {
             timeout_s: ai::clamp_timeout_s(self.ai_timeout_s),
             vision_png,
         };
+        let cancel = crate::ai::AiCancel::new();
+        self.ai_cancel = Some(cancel.clone());
         std::thread::spawn(move || {
-            let result = ai::request_proposal(&req);
+            let result = ai::request_proposal_with_cancel(&req, Some(&cancel));
             let _ = tx.send(AiResult::Proposal(result));
         });
+    }
+
+    pub(crate) fn cancel_ai(&mut self) {
+        if self.ai_vision_requested && self.ai_cancel.is_none() {
+            self.ai_vision_requested = false;
+            self.ai_vision_waiting = false;
+            self.ai_vision_frames = 0;
+            self.ai_busy = false;
+            self.ai_pending = AiWorkerKind::None;
+            self.ai_status = "Request cancelled.".into();
+            return;
+        }
+        if let Some(cancel) = &self.ai_cancel {
+            cancel.cancel();
+            self.ai_status = "Cancelling request…".into();
+        } else if let Some(cancel) = &self.ai_models_cancel {
+            cancel.cancel();
+            self.ai_models_status = "Cancelling model refresh…".into();
+        }
     }
 
     pub(crate) fn ai_run_task(&mut self) {
@@ -424,6 +502,8 @@ impl FractalOdysseyApp {
         }
         let mut out_path = PathBuf::from(&raw_path);
         let control = ExportControl::new();
+        control.set_tile_size(self.cap_tile_size);
+        control.set_motion_blur_subframes(self.cap_motion_blur);
         let request = match self.capture_kind {
             CaptureKind::Still => {
                 if out_path.extension().is_none() {
@@ -608,7 +688,7 @@ impl FractalOdysseyApp {
                 }
                 Err(e) => {
                     let msg = if e == "Cancelled" {
-                        "Export cancelled. Partial files may remain.".to_string()
+                        "Export cancelled. Partial output was cleaned up.".to_string()
                     } else {
                         format!("Export failed: {e}")
                     };
@@ -626,7 +706,29 @@ impl FractalOdysseyApp {
         // Export completion
         self.poll_active_export();
 
-        // Thumbnail worker
+        // Background project save result.
+        while let Some(res) = self.save_worker.poll() {
+            match res {
+                Ok(()) => {
+                    self.last_save = Instant::now();
+                    self.last_autosave_error = None;
+                }
+                Err(e) => {
+                    self.project_dirty = true;
+                    if self.last_autosave_error.as_deref() != Some(e.as_str()) {
+                        self.last_autosave_error = Some(e.clone());
+                        self.toast(format!("Could not save the project: {e}"));
+                    }
+                }
+            }
+        }
+
+        // Deferred FFmpeg availability probe.
+        if let Ok(res) = self.ffmpeg_rx.try_recv() {
+            self.ffmpeg_status = res;
+        }
+
+        // Thumbnail worker (render) and async PNG decoders.
         if let Some(worker) = &self.thumb_worker {
             let mut results = Vec::new();
             while let Ok(r) = worker.rx.try_recv() {
@@ -635,15 +737,27 @@ impl FractalOdysseyApp {
             for (id, path, res) in results {
                 match res {
                     Ok(()) => {
-                        if !self.load_thumb_texture(ctx, &id, &path) {
-                            self.gallery_failed.insert(id.clone());
-                        }
+                        // Rendering is done; allow the decode queue to take it.
+                        self.thumb_requested.remove(&id);
+                        self.queue_thumb_decode(&id, &path);
                     }
                     Err(e) => {
-                        self.thumb_requested.remove(&id);
-                        self.gallery_failed.insert(id.clone());
-                        let _ = e;
+                        self.record_thumb_error(&id, e);
                     }
+                }
+            }
+        }
+        let mut decoded = Vec::new();
+        while let Ok(r) = self.thumb_decode_rx.try_recv() {
+            decoded.push(r);
+        }
+        for item in decoded {
+            match item.result {
+                Ok((w, h, rgba)) => {
+                    self.upload_thumb_texture(ctx, &item.id, w, h, rgba);
+                }
+                Err(e) => {
+                    self.record_thumb_error(&item.id, format!("Could not decode thumbnail: {e}"));
                 }
             }
         }
@@ -659,6 +773,7 @@ impl FractalOdysseyApp {
                     if self.ai_pending == AiWorkerKind::Models {
                         self.ai_pending = AiWorkerKind::None;
                     }
+                    self.ai_models_cancel = None;
                     match res {
                         Ok(list) => {
                             self.ai_models_status = format!("{} model(s) available.", list.len());
@@ -671,7 +786,13 @@ impl FractalOdysseyApp {
                             }
                             self.ai_models = list;
                         }
-                        Err(e) => self.ai_models_status = e,
+                        Err(e) => {
+                            self.ai_models_status = if e.contains("cancelled") {
+                                "Model refresh cancelled.".into()
+                            } else {
+                                e
+                            };
+                        }
                     }
                 }
                 AiResult::Proposal(res) => {
@@ -680,6 +801,7 @@ impl FractalOdysseyApp {
                     self.ai_vision_requested = false;
                     self.ai_vision_waiting = false;
                     self.ai_vision_frames = 0;
+                    self.ai_cancel = None;
                     match res {
                         Ok(p) => {
                             self.ai_status = format!("Proposal ready: {}", p.summary);
@@ -687,8 +809,13 @@ impl FractalOdysseyApp {
                             self.ai_proposal = Some(p);
                         }
                         Err(e) => {
-                            self.ai_status = "No proposal.".into();
-                            self.ai_error = Some(e);
+                            if e.contains("cancelled") {
+                                self.ai_status = "Request cancelled.".into();
+                                self.ai_error = None;
+                            } else {
+                                self.ai_status = "No proposal.".into();
+                                self.ai_error = Some(e);
+                            }
                         }
                     }
                 }
@@ -823,6 +950,9 @@ impl FractalOdysseyApp {
             if cur != self.last_content || self.active_export.is_some() {
                 self.project_dirty = true;
             }
+            if self.settings != self.project.settings {
+                self.project_dirty = true;
+            }
             if cur != self.last_content && self.mode == NavMode::FreeFlight && self.is_2d() {
                 // 2D pan/zoom is stored in the project but not treated as a shape edit.
                 self.last_content = self.content_view();
@@ -858,14 +988,22 @@ impl FractalOdysseyApp {
             if self.recording.is_some() {
                 self.finish_recording(false, ctx, false);
             }
-            self.save_project_now();
+            if let Some(cancel) = &self.ai_cancel {
+                cancel.cancel();
+            }
+            if let Some(cancel) = &self.ai_models_cancel {
+                cancel.cancel();
+            }
+            self.flush_project_save();
         }
 
-        // Renderer stats and pipeline cache.
-        self.collect_renderer_stats(frame, close_requested);
+        // Renderer stats and device-lost / custom-formula checks.
+        self.collect_renderer_stats(frame);
 
         // Persistent repaint for progressive accumulation and animation.
-        let wait = if self.live_samples_now < self.live_samples_target {
+        let wait = if self.gpu_device_lost {
+            Duration::from_secs(1)
+        } else if self.live_samples_now < self.live_samples_target {
             Duration::from_millis(4)
         } else if self.moving_now || self.scene.animation.auto_animate {
             Duration::from_millis(8)

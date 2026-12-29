@@ -2,22 +2,57 @@
 //! export. Exports use their own wgpu device and can select an explicit adapter,
 //! so an offline render can run on a second GPU without disturbing the UI.
 
-use crate::gpu::{EffectiveRender, GpuUniforms, PostUniform, SHADER_SRC};
-use crate::model::{apply_evaluated, evaluate_keys, CameraPose, ScenePreset};
+use crate::gpu::{EffectiveRender, GpuUniforms, PostUniform};
+use crate::model::{
+    apply_evaluated, evaluate_keys, CameraPose, FormulaId, QualityPreset, ScenePreset,
+};
 use crate::pipeline_contract::{
     DEFAULT_EXPORT_TILE, MAX_EXPORT_TILE, MAX_MOTION_BLUR_SUBFRAMES, MIN_EXPORT_TILE,
 };
 use crate::state::SceneDocument;
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// PNG text chunk key used to embed a serialized `SceneDocument` in exports.
 pub const PNG_SCENE_METADATA_KEY: &str = "fractal_odyssey_scene";
+
+/// Motion-blur video keeps one u16 RGBA accumulator plus one RGBA frame in
+/// memory at the same time (8 + 4 bytes per final pixel). Reject requests above
+/// this working-memory cap instead of letting a large render exhaust RAM.
+const MAX_MOTION_BLUR_WORKING_BYTES: u64 = 512 * 1024 * 1024;
+const MOTION_BLUR_BYTES_PER_PIXEL: u64 = 12;
+/// Bounded waits for FFmpeg probe commands and encoder smoke tests.
+const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const FFMPEG_SMOKE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
+const MAX_FFMPEG_ERROR_CHARS: usize = 4096;
+
+fn motion_blur_working_bytes(width: u32, height: u32) -> Option<u64> {
+    (width as u64)
+        .checked_mul(height as u64)?
+        .checked_mul(MOTION_BLUR_BYTES_PER_PIXEL)
+}
+
+fn validate_motion_blur_memory(width: u32, height: u32, subframes: u32) -> Result<(), String> {
+    if subframes <= 1 {
+        return Ok(());
+    }
+    let needed = motion_blur_working_bytes(width, height)
+        .ok_or_else(|| "Motion-blur working memory estimate overflowed.".to_string())?;
+    if needed > MAX_MOTION_BLUR_WORKING_BYTES {
+        return Err(format!(
+            "Motion-blur video at {width}×{height} needs about {} MiB of working memory, above the {} MiB limit. Lower the resolution or set motion-blur sub-frames to 1.",
+            needed.div_ceil(1024 * 1024),
+            MAX_MOTION_BLUR_WORKING_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Adapter enumeration
@@ -114,15 +149,112 @@ pub fn list_adapters() -> Vec<AdapterSummary> {
         .collect()
 }
 
+struct ProbeOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    #[allow(dead_code)]
+    stderr: Vec<u8>,
+}
+
+/// Run a short-lived probe command with a bounded wait. Stdout and stderr are
+/// drained on helper threads so the child cannot block on a full pipe. On
+/// timeout the child is killed and reaped.
+fn command_output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<ProbeOutput, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut out_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut err_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = out_thread.take() {
+                        let _ = handle.join();
+                    }
+                    if let Some(handle) = err_thread.take() {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("timed out after {:.1}s", timeout.as_secs_f32()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = out_thread.take() {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = err_thread.take() {
+                    let _ = handle.join();
+                }
+                return Err(format!("wait failed: {e}"));
+            }
+        }
+    };
+    let stdout = out_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(ProbeOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
 /// NVIDIA telemetry from nvidia-smi, when available: (name, total MiB, used MiB, util %).
 pub fn nvidia_smi_rows() -> Vec<(String, u64)> {
-    let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let Ok(out) = command_output_with_timeout(cmd, Duration::from_secs(2)) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -141,13 +273,12 @@ pub fn nvidia_smi_rows() -> Vec<(String, u64)> {
 
 /// Live NVIDIA telemetry from nvidia-smi: per-GPU (name, total MiB, used MiB, util %, temp C).
 pub fn nvidia_live() -> Vec<(String, u64, u64, u32, u32)> {
-    let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    let Ok(out) = command_output_with_timeout(cmd, Duration::from_secs(2)) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -249,18 +380,55 @@ pub struct ExportRenderer {
     post_pipeline: wgpu::ComputePipeline,
     compute_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
+    compute_pl: wgpu::PipelineLayout,
+    post_pl: wgpu::PipelineLayout,
+    shader_formula: FormulaId,
     empty_bg: wgpu::BindGroup,
     compute_uniform: wgpu::Buffer,
     post_uniform: wgpu::Buffer,
     targets: Option<ExportTargets>,
 }
 
+fn export_shader_source(formula: FormulaId) -> String {
+    if formula.is_2d() {
+        crate::shaders::compose_2d_wgsl(formula, QualityPreset::Balanced)
+    } else {
+        crate::shaders::compose_3d_wgsl(formula, QualityPreset::Balanced)
+    }
+}
+
+fn build_export_pipelines(
+    device: &wgpu::Device,
+    compute_pl: &wgpu::PipelineLayout,
+    post_pl: &wgpu::PipelineLayout,
+    formula: FormulaId,
+) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
+    let source = export_shader_source(formula);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fo-export-shader"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("fo-export-compute-pipeline"),
+        layout: Some(compute_pl),
+        module: &shader,
+        entry_point: Some("cs_main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    let post_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("fo-export-post-pipeline"),
+        layout: Some(post_pl),
+        module: &shader,
+        entry_point: Some("cs_post"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    (compute_pipeline, post_pipeline)
+}
+
 impl ExportRenderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("fo-export-shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
-        });
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fo-export-compute-layout"),
             entries: &[
@@ -350,22 +518,8 @@ impl ExportRenderer {
             bind_group_layouts: &[&empty_layout, &post_layout],
             push_constant_ranges: &[],
         });
-        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("fo-export-compute-pipeline"),
-            layout: Some(&compute_pl),
-            module: &shader,
-            entry_point: Some("cs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-        let post_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("fo-export-post-pipeline"),
-            layout: Some(&post_pl),
-            module: &shader,
-            entry_point: Some("cs_post"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let (compute_pipeline, post_pipeline) =
+            build_export_pipelines(device, &compute_pl, &post_pl, FormulaId::Mandelbulb);
         let compute_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fo-export-compute-uniform"),
             size: std::mem::size_of::<GpuUniforms>() as u64,
@@ -385,11 +539,25 @@ impl ExportRenderer {
             post_pipeline,
             compute_layout,
             post_layout,
+            compute_pl,
+            post_pl,
+            shader_formula: FormulaId::Mandelbulb,
             empty_bg,
             compute_uniform,
             post_uniform,
             targets: None,
         }
+    }
+
+    fn ensure_formula(&mut self, formula: FormulaId) {
+        if self.shader_formula == formula {
+            return;
+        }
+        let (compute_pipeline, post_pipeline) =
+            build_export_pipelines(&self.device, &self.compute_pl, &self.post_pl, formula);
+        self.compute_pipeline = compute_pipeline;
+        self.post_pipeline = post_pipeline;
+        self.shader_formula = formula;
     }
 
     fn ensure_targets(&mut self, size: [u32; 2]) -> Result<(), String> {
@@ -502,10 +670,14 @@ impl ExportRenderer {
         supersample: u32,
         control: &ExportControl,
     ) -> Result<image::RgbaImage, String> {
+        self.ensure_formula(scene.formula);
         let ss = supersample.clamp(1, 3);
         let rw = tile_final[0] * ss;
         let rh = tile_final[1] * ss;
         self.ensure_targets([rw, rh])?;
+        let Some(targets) = self.targets.as_ref() else {
+            return Err("Export GPU targets were not allocated.".into());
+        };
         let samples = samples.clamp(1, 128);
         let mut prev_is_one = false;
         for s in 0..samples {
@@ -538,11 +710,7 @@ impl ExportRenderer {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.compute_pipeline);
-                pass.set_bind_group(
-                    0,
-                    &self.targets.as_ref().unwrap().compute_bgs[bg_index],
-                    &[],
-                );
+                pass.set_bind_group(0, &targets.compute_bgs[bg_index], &[]);
                 pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             }
             self.queue.submit(Some(enc.finish()));
@@ -564,15 +732,11 @@ impl ExportRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.as_ref().unwrap().accum_views[0],
-                        ),
+                        resource: wgpu::BindingResource::TextureView(&targets.accum_views[0]),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.as_ref().unwrap().output_view,
-                        ),
+                        resource: wgpu::BindingResource::TextureView(&targets.output_view),
                     },
                 ],
             })
@@ -587,15 +751,11 @@ impl ExportRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.as_ref().unwrap().accum_views[1],
-                        ),
+                        resource: wgpu::BindingResource::TextureView(&targets.accum_views[1]),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.as_ref().unwrap().output_view,
-                        ),
+                        resource: wgpu::BindingResource::TextureView(&targets.output_view),
                     },
                 ],
             })
@@ -610,7 +770,6 @@ impl ExportRenderer {
         );
         self.queue
             .write_buffer(&self.post_uniform, 0, bytemuck::bytes_of(&post));
-        let targets = self.targets.as_ref().unwrap();
         let padded = targets.readback_padded_row;
         let mut enc = self
             .device
@@ -694,7 +853,7 @@ impl ExportRenderer {
             }
             img
         };
-        self.targets.as_ref().unwrap().readback.unmap();
+        targets.readback.unmap();
         Ok(out)
     }
 
@@ -943,10 +1102,15 @@ pub fn ffmpeg_binary() -> String {
 
 /// Check that FFmpeg can start and reports a version. Returns the version line.
 pub fn check_ffmpeg(bin: &str) -> Result<String, String> {
-    let out = Command::new(bin)
-        .arg("-version")
-        .output()
-        .map_err(|e| format!("FFmpeg was not found ('{bin}'): {e}. Install FFmpeg or set FRACTAL_FFMPEG to its path."))?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("-version");
+    let out = command_output_with_timeout(cmd, FFMPEG_PROBE_TIMEOUT).map_err(|e| {
+        if e.starts_with("timed out") {
+            format!("FFmpeg probe '{bin} -version' {e}.")
+        } else {
+            format!("FFmpeg was not found ('{bin}'): {e}. Install FFmpeg or set FRACTAL_FFMPEG to its path.")
+        }
+    })?;
     if !out.status.success() {
         return Err(format!("'{bin} -version' failed with {}.", out.status));
     }
@@ -1017,149 +1181,154 @@ pub fn run_export_job(
         p.tile_size = 0;
         p.motion_blur_subframes = control.motion_blur_subframes();
     });
-    let result: Result<PathBuf, String> = match request {
-        ExportRequest::Still {
-            scene,
-            effective,
-            pose,
-            time,
-            width,
-            height,
-            samples,
-            supersample,
-            path,
-        } => {
-            let tile_size = control.tile_size();
-            let tiles =
-                tile_rects(width.clamp(16, 8192), height.clamp(16, 8192), tile_size).len() as u32;
-            control.update(|p| {
-                p.stage = "Still".into();
-                p.output = path.display().to_string();
-                p.total_frames = 1;
-                p.actual_width = width;
-                p.actual_height = height;
-                p.tile_total = tiles;
-                p.tile_index = 0;
-                p.tile_size = tile_size;
-                p.motion_blur_subframes = 1;
-            });
-            let img = renderer.render_image(
-                &scene,
-                &effective,
-                &pose,
+    let directory_existed =
+        matches!(&request, ExportRequest::Frames { directory, .. } if directory.exists());
+    let result: Result<PathBuf, String> = (|| -> Result<PathBuf, String> {
+        match request {
+            ExportRequest::Still {
+                scene,
+                effective,
+                pose,
                 time,
                 width,
                 height,
                 samples,
                 supersample,
-                control,
-                &mut |frac, detail| {
-                    control.update(|p| {
-                        p.fraction = frac;
-                        p.detail = detail.to_string();
-                    });
-                },
-            )?;
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                path,
+            } => {
+                let tile_size = control.tile_size();
+                let tiles = tile_rects(width.clamp(16, 8192), height.clamp(16, 8192), tile_size)
+                    .len() as u32;
+                control.update(|p| {
+                    p.stage = "Still".into();
+                    p.output = path.display().to_string();
+                    p.total_frames = 1;
+                    p.actual_width = width;
+                    p.actual_height = height;
+                    p.tile_total = tiles;
+                    p.tile_index = 0;
+                    p.tile_size = tile_size;
+                    p.motion_blur_subframes = 1;
+                });
+                let img = renderer.render_image(
+                    &scene,
+                    &effective,
+                    &pose,
+                    time,
+                    width,
+                    height,
+                    samples,
+                    supersample,
+                    control,
+                    &mut |frac, detail| {
+                        control.update(|p| {
+                            p.fraction = frac;
+                            p.detail = detail.to_string();
+                        });
+                    },
+                )?;
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                    }
                 }
-            }
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("png")
-                .to_ascii_lowercase();
-            if ext == "jpg" || ext == "jpeg" {
-                let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-                rgb.save(&path)
-                    .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
-            } else {
-                let mut doc = scene_document_for_still(&scene, &pose, time);
-                let _ = doc.validate();
-                write_png_with_scene(&path, &img, &doc)?;
-            }
-            Ok(path)
-        }
-        ExportRequest::Video {
-            scene,
-            effective,
-            keys,
-            duration,
-            fps,
-            width,
-            height,
-            samples,
-            supersample,
-            path,
-            ffmpeg,
-        } => {
-            let version = check_ffmpeg(&ffmpeg)?;
-            control.update(|p| {
-                p.stage = "Video".into();
-                p.detail = version;
-                p.output = path.display().to_string();
-            });
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("png")
+                    .to_ascii_lowercase();
+                if ext == "jpg" || ext == "jpeg" {
+                    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                    rgb.save(&path)
+                        .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+                } else {
+                    let mut doc = scene_document_for_still(&scene, &pose, time);
+                    let _ = doc.validate();
+                    write_png_with_scene(&path, &img, &doc)?;
                 }
+                Ok(path)
             }
-            export_video(
-                &mut renderer,
-                &scene,
-                &effective,
-                &keys,
+            ExportRequest::Video {
+                scene,
+                effective,
+                keys,
                 duration,
                 fps,
                 width,
                 height,
                 samples,
                 supersample,
-                &path,
-                &ffmpeg,
-                control,
-            )?;
-            Ok(path)
-        }
-        ExportRequest::Frames {
-            scene,
-            effective,
-            keys,
-            duration,
-            fps,
-            width,
-            height,
-            samples,
-            supersample,
-            directory,
-        } => {
-            control.update(|p| {
-                p.stage = "Frames".into();
-                p.output = directory.display().to_string();
-                p.detail = "Writing PNG frames".into();
-            });
-            std::fs::create_dir_all(&directory)
-                .map_err(|e| format!("Cannot create {}: {e}", directory.display()))?;
-            export_frames(
-                &mut renderer,
-                &scene,
-                &effective,
-                &keys,
+                path,
+                ffmpeg,
+            } => {
+                let version = check_ffmpeg(&ffmpeg)?;
+                control.update(|p| {
+                    p.stage = "Video".into();
+                    p.detail = version;
+                    p.output = path.display().to_string();
+                });
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                    }
+                }
+                export_video(
+                    &mut renderer,
+                    &scene,
+                    &effective,
+                    &keys,
+                    duration,
+                    fps,
+                    width,
+                    height,
+                    samples,
+                    supersample,
+                    &path,
+                    &ffmpeg,
+                    control,
+                )?;
+                Ok(path)
+            }
+            ExportRequest::Frames {
+                scene,
+                effective,
+                keys,
                 duration,
                 fps,
                 width,
                 height,
                 samples,
                 supersample,
-                &directory,
-                control,
-            )?;
-            Ok(directory)
+                directory,
+            } => {
+                control.update(|p| {
+                    p.stage = "Frames".into();
+                    p.output = directory.display().to_string();
+                    p.detail = "Writing PNG frames".into();
+                });
+                std::fs::create_dir_all(&directory)
+                    .map_err(|e| format!("Cannot create {}: {e}", directory.display()))?;
+                export_frames(
+                    &mut renderer,
+                    &scene,
+                    &effective,
+                    &keys,
+                    duration,
+                    fps,
+                    width,
+                    height,
+                    samples,
+                    supersample,
+                    &directory,
+                    !directory_existed,
+                    control,
+                )?;
+                Ok(directory)
+            }
         }
-    };
+    })();
     match &result {
         Ok(path) => {
             let size = if path.is_file() {
@@ -1185,7 +1354,7 @@ pub fn run_export_job(
                     p.cancelled = true;
                     p.finished = Some(Instant::now());
                     p.stage = "Cancelled".into();
-                    p.detail = "The export was stopped. Partial files may remain.".into();
+                    p.detail = "The export was stopped. Incomplete output was removed.".into();
                 });
             } else {
                 control.fail(e);
@@ -1225,11 +1394,9 @@ pub fn preferred_h264_encoder(
 }
 
 fn ffmpeg_encoder_listing(ffmpeg: &str) -> Option<String> {
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-encoders"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-encoders"]);
+    let out = command_output_with_timeout(cmd, FFMPEG_PROBE_TIMEOUT).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1289,6 +1456,17 @@ fn video_encoder_args(encoder: &str) -> Vec<&'static str> {
 /// `encoder` is one of `h264_nvenc`, `h264_vaapi`, `h264_videotoolbox` or
 /// `libx264`. `test_sink` replaces the output file with `-f null -` for the
 /// encoder smoke test.
+/// FFmpeg parses a positional path that begins with `-` as an option. Prefix
+/// only those relative paths with `./` so they stay literal file names.
+fn ffmpeg_output_arg(output: &Path) -> String {
+    let text = output.display().to_string();
+    if text.starts_with('-') {
+        format!("./{text}")
+    } else {
+        text
+    }
+}
+
 fn ffmpeg_rawvideo_args(
     encoder: &str,
     width: u32,
@@ -1329,7 +1507,7 @@ fn ffmpeg_rawvideo_args(
         args.extend(["-f".to_string(), "null".to_string(), "-".to_string()]);
     } else {
         args.extend(["-movflags".to_string(), "+faststart".to_string()]);
-        args.push(output.display().to_string());
+        args.push(ffmpeg_output_arg(output));
     }
     args
 }
@@ -1350,12 +1528,18 @@ fn encoder_smoke_test(ffmpeg: &str, encoder: &'static str) -> bool {
     else {
         return false;
     };
-    let frame = vec![0u8; 64 * 64 * 4];
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&frame);
-        let _ = stdin.write_all(&frame);
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let frame = vec![0u8; 64 * 64 * 4];
+            let _ = stdin.write_all(&frame);
+            let _ = stdin.write_all(&frame);
+        })
+    });
+    let status = wait_child_with_timeout(&mut child, FFMPEG_SMOKE_TIMEOUT);
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    matches!(child.wait(), Ok(status) if status.success())
+    matches!(status, Ok(Some(status)) if status.success())
 }
 
 static ENCODER_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
@@ -1406,6 +1590,11 @@ fn export_video(
     // Raw RGBA frames are streamed straight into FFmpeg stdin. Pick the best
     // H.264 encoder (hardware preferred, libx264 fallback) and retry with
     // libx264 if a hardware encoder fails at runtime.
+    validate_motion_blur_memory(
+        width.clamp(16, 8192),
+        height.clamp(16, 8192),
+        control.motion_blur_subframes(),
+    )?;
     let encoder = choose_h264_encoder(ffmpeg);
     match export_video_with_encoder(
         renderer,
@@ -1426,10 +1615,16 @@ fn export_video(
         Ok(()) => Ok(()),
         Err(e) if e != "Cancelled" && encoder != "libx264" => {
             remember_encoder(ffmpeg, "libx264");
+            // The guard already removes partial output, but remove it again so
+            // the retry always starts from a clean path even with `-y`.
+            let _ = std::fs::remove_file(path);
             control.update(|p| {
                 p.frame = 0;
                 p.fraction = 0.0;
-                p.detail = format!("{encoder} failed ({e}); retrying with libx264");
+                p.detail = format!(
+                    "{encoder} failed ({}); retrying with libx264",
+                    truncate_ffmpeg_error(&e)
+                );
             });
             export_video_with_encoder(
                 renderer,
@@ -1447,9 +1642,155 @@ fn export_video(
                 "libx264",
                 control,
             )
-            .map_err(|e2| format!("{e} (libx264 fallback also failed: {e2})"))
+            .map_err(|e2| {
+                format!(
+                    "{} (libx264 fallback also failed: {})",
+                    truncate_ffmpeg_error(&e),
+                    truncate_ffmpeg_error(&e2)
+                )
+            })
         }
         Err(e) => Err(e),
+    }
+}
+
+fn truncate_ffmpeg_error(err: &str) -> String {
+    let trimmed = err.trim();
+    if trimmed.chars().count() <= MAX_FFMPEG_ERROR_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_FFMPEG_ERROR_CHARS).collect();
+        out.push_str(" … (FFmpeg output truncated)");
+        out
+    }
+}
+
+/// Drain FFmpeg stderr on a helper thread so a noisy encoder cannot fill the
+/// pipe and block the export loop. Keep a bounded tail for the error message.
+fn drain_child_stderr(mut pipe: ChildStderr) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = MAX_FFMPEG_STDERR_BYTES.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
+}
+
+/// Remove previously written frame files when an export fails or is cancelled.
+struct FrameFilesGuard {
+    dir: PathBuf,
+    files: Vec<PathBuf>,
+    remove_dir_if_empty: bool,
+    committed: bool,
+}
+
+impl Drop for FrameFilesGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for path in self.files.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+        if self.remove_dir_if_empty {
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+}
+
+/// Owns the FFmpeg child, its stdin, stderr reader and output file. On any
+/// early return (cancel, render error, pipe error) Drop closes stdin, kills
+/// and waits the child, joins the reader, and removes the partial output.
+/// Call `finish` to commit a successful file.
+struct VideoProcessGuard {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+    output: PathBuf,
+    committed: bool,
+}
+
+impl VideoProcessGuard {
+    fn new(mut child: Child, output: &Path) -> Result<Self, String> {
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Could not open FFmpeg stdin.".into());
+            }
+        };
+        let stderr = child.stderr.take().map(drain_child_stderr);
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            stderr,
+            output: output.to_path_buf(),
+            committed: false,
+        })
+    }
+
+    fn stdin(&mut self) -> Result<&mut ChildStdin, String> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| "FFmpeg stdin is already closed.".to_string())
+    }
+
+    fn finish(mut self, encoder: &str) -> Result<(), String> {
+        self.stdin.take();
+        let status = match self.child.as_mut() {
+            Some(child) => child
+                .wait()
+                .map_err(|e| format!("FFmpeg wait failed: {e}"))?,
+            None => return Err("FFmpeg process is missing.".to_string()),
+        };
+        self.child.take();
+        let err = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            return Err(format!(
+                "FFmpeg failed ({}, {encoder}): {}",
+                status,
+                truncate_ffmpeg_error(&err)
+            ));
+        }
+        if !self.output.is_file() {
+            return Err(format!(
+                "FFmpeg reported success but {} was not written.",
+                self.output.display()
+            ));
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for VideoProcessGuard {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.output);
+        }
     }
 }
 
@@ -1489,34 +1830,28 @@ fn export_video_with_encoder(
         p.detail = format!("{encoder} · {subframes} sub-frame(s)/frame");
     });
     let args = ffmpeg_rawvideo_args(encoder, width, height, fps, path, false);
-    let mut child = Command::new(ffmpeg)
+    let child = Command::new(ffmpeg)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not start FFmpeg ('{ffmpeg}'): {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("Could not open FFmpeg stdin.")?;
+    let mut guard = VideoProcessGuard::new(child, path)?;
     let start = Instant::now();
     // Half-frame shutter interval for temporal accumulation.
     let shutter_s = 0.5 / fps as f32;
     for frame in 0..total_frames {
         if control.is_cancelled() {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(path);
             return Err("Cancelled".into());
         }
         let base_t = frame as f32 / fps as f32;
-        let mut accumulator: Vec<u32> = Vec::new();
+        // 16 sub-frames max: each channel sum is at most 16 * 255 = 4080, which
+        // fits in u16. This halves accumulator memory versus u32.
+        let mut accumulator: Vec<u16> = Vec::new();
         let mut single: Option<image::RgbaImage> = None;
         for sub in 0..subframes {
             if control.is_cancelled() {
-                drop(stdin);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(path);
                 return Err("Cancelled".into());
             }
             let t = if subframes <= 1 {
@@ -1569,48 +1904,38 @@ fn export_video_with_encoder(
             } else {
                 let raw = img.as_raw();
                 if accumulator.is_empty() {
-                    accumulator = vec![0u32; raw.len()];
+                    accumulator = vec![0u16; raw.len()];
                 }
                 for (acc, &b) in accumulator.iter_mut().zip(raw.iter()) {
-                    *acc += b as u32;
+                    *acc = acc.saturating_add(u16::from(b));
                 }
             }
         }
         if let Some(img) = single {
-            stdin
+            guard
+                .stdin()?
                 .write_all(img.as_raw())
                 .map_err(|e| format!("FFmpeg closed its input early: {e}"))?;
         } else {
             let n = subframes;
-            let rounded: Vec<u8> = accumulator
-                .iter()
-                .map(|&a| ((a + n / 2) / n).min(255) as u8)
-                .collect();
-            stdin
-                .write_all(&rounded)
-                .map_err(|e| format!("FFmpeg closed its input early: {e}"))?;
+            // Convert and write in small chunks so no full-size rounded RGBA
+            // frame is allocated alongside the accumulator.
+            const ELEMENTS_PER_CHUNK: usize = 16 * 1024;
+            let mut rounded = Vec::with_capacity(ELEMENTS_PER_CHUNK);
+            let stdin = guard.stdin()?;
+            for chunk in accumulator.chunks(ELEMENTS_PER_CHUNK) {
+                rounded.clear();
+                for &a in chunk {
+                    rounded.push(((u32::from(a) + n / 2) / n).min(255) as u8);
+                }
+                stdin
+                    .write_all(&rounded)
+                    .map_err(|e| format!("FFmpeg closed its input early: {e}"))?;
+            }
         }
         control.update(|p| p.frame = frame + 1);
     }
-    drop(stdin);
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("FFmpeg wait failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "FFmpeg failed ({}, {encoder}): {}",
-            out.status,
-            err.trim()
-        ));
-    }
-    if !path.is_file() {
-        return Err(format!(
-            "FFmpeg reported success but {} was not written.",
-            path.display()
-        ));
-    }
-    Ok(())
+    guard.finish(encoder)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1626,6 +1951,7 @@ fn export_frames(
     samples: u32,
     supersample: u32,
     directory: &Path,
+    remove_dir_if_empty: bool,
     control: &ExportControl,
 ) -> Result<(), String> {
     let fps = fps.clamp(1, 60);
@@ -1642,6 +1968,12 @@ fn export_frames(
         p.actual_width = width;
         p.actual_height = height;
     });
+    let mut guard = FrameFilesGuard {
+        dir: directory.to_path_buf(),
+        files: Vec::new(),
+        remove_dir_if_empty,
+        committed: false,
+    };
     let start = Instant::now();
     for frame in 0..total_frames {
         if control.is_cancelled() {
@@ -1679,10 +2011,12 @@ fn export_frames(
             },
         )?;
         let path = directory.join(format!("frame_{frame:05}.png"));
+        guard.files.push(path.clone());
         img.save(&path)
             .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
         control.update(|p| p.frame = frame + 1);
     }
+    guard.committed = true;
     Ok(())
 }
 
@@ -1916,6 +2250,35 @@ mod tests {
         assert_eq!(c.motion_blur_subframes(), MAX_MOTION_BLUR_SUBFRAMES);
         c.set_motion_blur_subframes(4);
         assert_eq!(c.motion_blur_subframes(), 4);
+    }
+
+    #[test]
+    fn motion_blur_memory_cap_rejects_oversized_frames() {
+        assert_eq!(
+            motion_blur_working_bytes(3840, 2160),
+            Some(3840 * 2160 * MOTION_BLUR_BYTES_PER_PIXEL)
+        );
+        assert!(validate_motion_blur_memory(3840, 2160, 4).is_ok());
+        assert!(validate_motion_blur_memory(8192, 8192, 4).is_err());
+        // No accumulator is allocated with a single sub-frame.
+        assert!(validate_motion_blur_memory(8192, 8192, 1).is_ok());
+        // Overflow is rejected rather than wrapping to a small estimate.
+        assert!(motion_blur_working_bytes(u32::MAX, u32::MAX).is_none());
+        assert!(validate_motion_blur_memory(u32::MAX, u32::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn ffmpeg_output_arg_escapes_leading_dash_and_errors_are_bounded() {
+        let args = ffmpeg_rawvideo_args("libx264", 64, 64, 12, Path::new("-clip.mp4"), false);
+        assert_eq!(args.last().map(String::as_str), Some("./-clip.mp4"));
+        let normal = ffmpeg_rawvideo_args("libx264", 64, 64, 12, Path::new("clip.mp4"), false);
+        assert_eq!(normal.last().map(String::as_str), Some("clip.mp4"));
+
+        let long = "x".repeat(MAX_FFMPEG_ERROR_CHARS + 500);
+        let truncated = truncate_ffmpeg_error(&long);
+        assert!(truncated.contains("FFmpeg output truncated"));
+        assert!(truncated.chars().count() < MAX_FFMPEG_ERROR_CHARS + 64);
+        assert_eq!(truncate_ffmpeg_error("  short error \n"), "short error");
     }
 
     #[test]

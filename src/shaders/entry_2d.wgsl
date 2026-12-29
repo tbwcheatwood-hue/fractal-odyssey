@@ -12,6 +12,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let full = u.tile_offset.xy + vec2<f32>(gid.xy) + vec2<f32>(0.5 + jx, 0.5 + jy);
     let uv = full / max(u.target_resolution.xy, vec2<f32>(1.0));
     var val = render2d(uv);
+    if (!(val.x >= 0.0 && val.y >= 0.0 && val.z >= 0.0) || any(val.rgb > vec3<f32>(1.0e6))) {
+        val = vec4<f32>(0.02, 0.025, 0.04, 8.0);
+    }
     val = vec4<f32>(clamp(val.rgb, vec3<f32>(0.0), vec3<f32>(160.0)), clamp(val.a, 0.01, 80.0));
     if (sample_i > 0u) {
         let prev = textureLoad(prev_tex, local, 0);

@@ -1,8 +1,8 @@
 #![allow(clippy::field_reassign_with_default)]
 //! Integration coverage for camera flight, orbit, precision and ambient math.
 
-use fractal_odyssey::model::CameraPose;
-use fractal_odyssey::model::Easing;
+use fractal_odyssey::gpu::{EffectiveRender, GpuUniforms};
+use fractal_odyssey::model::{CameraPose, Easing, FormulaId, ScenePreset};
 use fractal_odyssey::navigation::{
     ambient_pose, camera_basis, eased, look_at_pose, normalise_deg, ray_from_uv, OrbitState,
     PrecisionGuard, PITCH_LIMIT_DEG,
@@ -274,6 +274,56 @@ fn precision_guard_slows_near_surfaces_and_stays_finite() {
     };
     let after_bad = guard.update(&bad_pose, -5.0, -2.0);
     assert!(after_bad.is_finite() && after_bad >= 0.0);
+}
+
+#[test]
+fn deep_2d_pan_preserves_low_bits_and_reaches_uniforms() {
+    let mut pose = CameraPose::default();
+    let base_x = -0.743643887037151;
+    let base_y = 0.131825904205330;
+    pose.set_center_2d_f64(base_x, base_y);
+    let hi_before = pose.position[0];
+    // A 1e-10 pan is below one f32 ulp at this centre.
+    let dx = 1.0e-10f32;
+    let dy = -2.0e-10f32;
+    pose.pan_2d(dx, dy);
+    assert_eq!(
+        pose.position[0], hi_before,
+        "high part cannot move this far"
+    );
+    let (cx, cy) = pose.center_2d();
+    assert!((cx.to_f64() - (base_x + dx as f64)).abs() < 1.0e-15);
+    assert!((cy.to_f64() - (base_y + dy as f64)).abs() < 1.0e-15);
+
+    // Repeated tiny pans accumulate in the low part instead of rounding away.
+    let mut repeated = pose.clone();
+    for _ in 0..1000 {
+        repeated.pan_2d(dx, 0.0);
+    }
+    let (rx, _) = repeated.center_2d();
+    assert!((rx.to_f64() - (cx.to_f64() + 1000.0 * dx as f64)).abs() < 1.0e-14);
+
+    let mut scene = ScenePreset::default();
+    scene.formula = FormulaId::Mandelbrot2D;
+    let eff = EffectiveRender::from_scene(&scene, false, false);
+    let u = GpuUniforms::build(&scene, &eff, &pose, [64, 64], [0, 0], [64, 64], 0, 1, 0.0);
+    assert_eq!(u.cam_pos[0], cx.hi);
+    assert_eq!(u.cam_pos[1], cy.hi);
+    assert_eq!(u.misc[0], cx.lo);
+    assert_eq!(u.misc[1], cy.lo);
+
+    // Old JSON without position_lo still loads cleanly with zero residuals.
+    let legacy = r#"{"position":[-0.75,0.1,4.0],"yaw_deg":0.0,"pitch_deg":0.0,"roll_deg":0.0,"fov_deg":60.0,"focus_distance":4.0}"#;
+    let parsed: CameraPose = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.position_lo, [0.0; 3]);
+    assert_eq!(parsed.position, [-0.75, 0.1, 4.0]);
+
+    // Sanitising non-finite residuals keeps the pose usable.
+    let mut bad = pose.clone();
+    bad.position_lo = [f32::NAN, f32::INFINITY, 9.0];
+    bad.sanitize();
+    assert!(bad.position_lo.iter().all(|v| v.is_finite()));
+    assert_eq!(bad.position_lo[2], 0.0);
 }
 
 #[test]

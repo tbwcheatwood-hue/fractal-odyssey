@@ -1,14 +1,13 @@
 //! Application state, navigation runtime, timeline/capture orchestration and
 //! persistence for the desktop app. UI drawing lives in `ui.rs` / `ui_modals.rs`.
 
-use crate::ai::{AiProposal, AiProvider, AiTask};
+use crate::ai::{AiCancel, AiProposal, AiProvider, AiTask};
 use crate::export::{self, AdapterSummary, ExportControl, ExportDevice, ExportRenderer};
 use crate::gpu::{EffectiveRender, GpuUniforms, LiveRenderer, PostUniform};
 use crate::model::*;
 use crate::navigation::{NavMode, OrbitState, PrecisionGuard};
 use crate::state::document::{CustomFormulaRef, PresetMorph};
 use crate::state::history::History;
-use crate::state::runtime::RuntimeState;
 use crate::storage;
 use crate::worlds::{self, RandomLocks};
 use eframe::egui;
@@ -110,32 +109,127 @@ impl ThumbWorker {
                 worlds::apply_quality(&mut scene, QualityPreset::Balanced, base);
                 let effective = EffectiveRender::from_scene(&scene, false, false);
                 let control = ExportControl::new();
-                let result = renderer
-                    .as_mut()
-                    .unwrap()
-                    .render_image(
-                        &scene,
-                        &effective,
-                        &job.pose,
-                        job.time,
-                        640,
-                        360,
-                        10,
-                        1,
-                        &control,
-                        &mut |_, _| {},
-                    )
-                    .and_then(|img| {
-                        if let Some(parent) = job.path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        img.save(&job.path)
-                            .map_err(|e| format!("Could not save thumbnail: {e}"))
-                    });
+                let result = match renderer.as_mut() {
+                    Some(r) => r
+                        .render_image(
+                            &scene,
+                            &effective,
+                            &job.pose,
+                            job.time,
+                            640,
+                            360,
+                            10,
+                            1,
+                            &control,
+                            &mut |_, _| {},
+                        )
+                        .and_then(|img| {
+                            if let Some(parent) = job.path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            img.save(&job.path)
+                                .map_err(|e| format!("Could not save thumbnail: {e}"))
+                        }),
+                    None => Err("Thumbnail renderer was not created.".into()),
+                };
                 let _ = done_tx.send((job.id, job.path.clone(), result));
             }
         });
         Self { tx, rx }
+    }
+}
+
+pub(crate) struct ThumbDecodeResult {
+    pub id: String,
+    pub result: Result<(usize, usize, Vec<u8>), String>,
+}
+
+/// One background PNG decoder for gallery thumbnails.
+pub(crate) fn spawn_thumb_decoder() -> (Sender<(String, PathBuf)>, Receiver<ThumbDecodeResult>) {
+    let (job_tx, job_rx) = channel::<(String, PathBuf)>();
+    let (done_tx, done_rx) = channel::<ThumbDecodeResult>();
+    std::thread::spawn(move || {
+        for (id, path) in job_rx {
+            let result = image::open(&path)
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    (
+                        rgba.width() as usize,
+                        rgba.height() as usize,
+                        rgba.into_raw(),
+                    )
+                })
+                .map_err(|e| e.to_string());
+            if done_tx.send(ThumbDecodeResult { id, result }).is_err() {
+                break;
+            }
+        }
+    });
+    (job_tx, done_rx)
+}
+
+struct SaveJob {
+    project: Project,
+    done: Option<Sender<Result<(), String>>>,
+}
+
+/// Coalescing background project writer. Queued saves collapse into the latest
+/// snapshot before serialization and disk work happen on the worker thread.
+pub(crate) struct SaveWorker {
+    tx: Sender<SaveJob>,
+    rx: Receiver<Result<(), String>>,
+}
+
+impl SaveWorker {
+    pub(crate) fn spawn() -> Self {
+        let (tx, job_rx) = channel::<SaveJob>();
+        let (result_tx, rx) = channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            while let Ok(first) = job_rx.recv() {
+                let mut project = first.project;
+                let mut waiters = Vec::new();
+                if let Some(done) = first.done {
+                    waiters.push(done);
+                }
+                while let Ok(job) = job_rx.try_recv() {
+                    project = job.project;
+                    if let Some(done) = job.done {
+                        waiters.push(done);
+                    }
+                }
+                let res = storage::save_project(&project).map(|_| ());
+                for done in waiters {
+                    let _ = done.send(res.clone());
+                }
+                let _ = result_tx.send(res);
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub(crate) fn schedule(&self, project: Project) {
+        let _ = self.tx.send(SaveJob {
+            project,
+            done: None,
+        });
+    }
+
+    pub(crate) fn poll(&self) -> Option<Result<(), String>> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Queue the latest project and wait until that snapshot is written.
+    pub(crate) fn flush(&self, project: Project) -> Result<(), String> {
+        let (done_tx, done_rx) = channel();
+        self.tx
+            .send(SaveJob {
+                project,
+                done: Some(done_tx),
+            })
+            .map_err(|_| "The background save worker stopped.".to_string())?;
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "Timed out while waiting for the project save.".to_string())?
     }
 }
 
@@ -294,11 +388,17 @@ pub struct FractalOdysseyApp {
     pub(crate) last_export_note: String,
 
     // ------------------------- gallery / thumbnails ----------------------
+    pub(crate) cap_tile_size: u32,
+    pub(crate) cap_motion_blur: u32,
     pub(crate) gallery_filter_custom: bool,
     pub(crate) gallery_tex: HashMap<String, TextureHandle>,
     pub(crate) gallery_failed: HashSet<String>,
+    pub(crate) gallery_errors: HashMap<String, String>,
     pub(crate) thumb_requested: HashSet<String>,
     pub(crate) thumb_worker: Option<ThumbWorker>,
+    pub(crate) thumb_decode_tx: Sender<(String, PathBuf)>,
+    pub(crate) thumb_decode_rx: Receiver<ThumbDecodeResult>,
+    pub(crate) worlds_cache: Vec<WorldPreset>,
 
     // ------------------------- AI director -------------------------------
     pub(crate) ai_provider: AiProvider,
@@ -328,6 +428,10 @@ pub struct FractalOdysseyApp {
     pub(crate) ai_vision_frames: u32,
     pub(crate) ai_tx: Sender<AiResult>,
     pub(crate) ai_rx: Receiver<AiResult>,
+    pub(crate) ai_cancel: Option<AiCancel>,
+    pub(crate) ai_models_cancel: Option<AiCancel>,
+    pub(crate) ffmpeg_rx: Receiver<Result<String, String>>,
+    pub(crate) save_worker: SaveWorker,
 
     // ------------------------- rendering runtime -------------------------
     pub(crate) anim_time: f32,
@@ -345,8 +449,7 @@ pub struct FractalOdysseyApp {
     pub(crate) live_samples_now: u32,
     pub(crate) live_samples_target: u32,
     pub(crate) live_dispatch_ms: f32,
-    pub(crate) pipeline_saved_at: Instant,
-    pub(crate) last_pipeline_bytes: usize,
+    pub(crate) gpu_device_lost: bool,
     pub(crate) last_high_contrast: bool,
     pub(crate) last_reduced_motion: bool,
 
@@ -358,9 +461,6 @@ pub struct FractalOdysseyApp {
     // ------------------------- shared document metadata ------------------
     pub(crate) preset_morph: Option<PresetMorph>,
     pub(crate) custom_formula: Option<CustomFormulaRef>,
-    /// Non-serializable input/UI state. Mirrored with the legacy fields above
-    /// for now; the UI wave switches reads to this struct.
-    pub(crate) runtime: RuntimeState,
 }
 
 impl FractalOdysseyApp {
@@ -379,14 +479,12 @@ impl FractalOdysseyApp {
             .as_ref()
             .ok_or("This build needs the wgpu backend. Start the app without --no-gpu options.")?;
         let adapter_info = render_state.adapter.get_info();
-        let cache_path = storage::data_dir().join("pipeline.cache");
-        let pipeline_bytes = std::fs::read(&cache_path).ok();
         let mut live = LiveRenderer::new(
             &render_state.device,
             &render_state.queue,
             adapter_info.clone(),
             render_state.target_format,
-            pipeline_bytes.as_deref(),
+            None,
         );
         live.sample_index = 0;
         render_state
@@ -414,9 +512,16 @@ impl FractalOdysseyApp {
         );
 
         let known_adapters = export::list_adapters();
-        let ffmpeg_status = export::check_ffmpeg(&export::ffmpeg_binary());
+        let (ffmpeg_tx, ffmpeg_rx) = channel();
+        let ffmpeg_bin = export::ffmpeg_binary();
+        std::thread::spawn(move || {
+            let _ = ffmpeg_tx.send(export::check_ffmpeg(&ffmpeg_bin));
+        });
+        let ffmpeg_status = Err("Checking FFmpeg availability…".into());
 
         let (ai_tx, ai_rx) = channel::<AiResult>();
+        let (thumb_decode_tx, thumb_decode_rx) = spawn_thumb_decoder();
+        let worlds_cache = worlds::all_worlds();
         let now = Instant::now();
         let placeholder_scene = ScenePreset::default();
         let mut app = Self {
@@ -489,6 +594,8 @@ impl FractalOdysseyApp {
             cap_ss: settings.capture_supersample,
             cap_fps: settings.capture_fps,
             cap_duration: settings.capture_duration,
+            cap_tile_size: crate::pipeline_contract::DEFAULT_EXPORT_TILE,
+            cap_motion_blur: 1,
             cap_path: String::new(),
             cap_path_edited: false,
             active_export: None,
@@ -496,8 +603,12 @@ impl FractalOdysseyApp {
             gallery_filter_custom: false,
             gallery_tex: HashMap::new(),
             gallery_failed: HashSet::new(),
+            gallery_errors: HashMap::new(),
             thumb_requested: HashSet::new(),
             thumb_worker: None,
+            thumb_decode_tx,
+            thumb_decode_rx,
+            worlds_cache,
             ai_provider: AiProvider::LmStudio,
             ai_base: AiProvider::LmStudio.default_base().into(),
             ai_model: AiProvider::LmStudio.default_model().into(),
@@ -512,13 +623,17 @@ impl FractalOdysseyApp {
             ai_undo: None,
             ai_last_note: String::new(),
             ai_api_key: String::new(),
-            ai_timeout_s: 60,
+            ai_timeout_s: crate::ai::DEFAULT_TIMEOUT_S,
             ai_vlm: false,
             ai_vision_requested: false,
             ai_vision_waiting: false,
             ai_vision_frames: 0,
             ai_tx,
             ai_rx,
+            ai_cancel: None,
+            ai_models_cancel: None,
+            ffmpeg_rx,
+            save_worker: SaveWorker::spawn(),
             anim_time: 0.0,
             last_frame: now,
             fps_smooth: 60.0,
@@ -537,8 +652,7 @@ impl FractalOdysseyApp {
             live_samples_now: 0,
             live_samples_target: 1,
             live_dispatch_ms: 0.0,
-            pipeline_saved_at: now,
-            last_pipeline_bytes: pipeline_bytes.as_ref().map(|v| v.len()).unwrap_or(0),
+            gpu_device_lost: false,
             last_high_contrast: settings.high_contrast,
             last_reduced_motion: settings.reduced_motion,
             toast_msg: None,
@@ -546,10 +660,6 @@ impl FractalOdysseyApp {
             last_autosave_error: None,
             preset_morph: None,
             custom_formula: None,
-            runtime: RuntimeState {
-                pointer_lock_confined: !wayland_display_present(),
-                ..RuntimeState::default()
-            },
         };
 
         // Restore previous working scene, or load a curated world on first run.
@@ -642,6 +752,11 @@ impl FractalOdysseyApp {
         c.palette_offset = 0.0;
         c.render = RenderSettings::default();
         c
+    }
+
+    /// Refresh the morph-world list only when world presets change.
+    pub(crate) fn refresh_world_cache(&mut self) {
+        self.worlds_cache = worlds::all_worlds();
     }
 
     pub(crate) fn find_world(&self, id: &str) -> Option<WorldPreset> {

@@ -1,1 +1,15 @@
 target/
+.env
+.env.*
+*.log
+*.tmp
+*.swp
+dist/
+.idea/
+.vscode/
+__pycache__/
+*.AppImage
+fractal-odyssey-data/
+pipeline.cache
+project.json
+exports/

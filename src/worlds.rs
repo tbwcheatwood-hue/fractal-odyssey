@@ -411,9 +411,12 @@ pub fn curated_worlds() -> Vec<WorldPreset> {
         .get_or_init(|| {
             BUILTIN_WORLD_RON
                 .iter()
-                .map(|(id, text)| {
-                    parse_world_preset_file(text)
-                        .unwrap_or_else(|e| panic!("built-in world '{id}' is invalid: {e}"))
+                .filter_map(|(id, text)| match parse_world_preset_file(text) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        eprintln!("Built-in world '{id}' was skipped: {e}");
+                        None
+                    }
                 })
                 .collect()
         })
@@ -427,9 +430,12 @@ pub fn gallery_2d_scenes() -> Vec<ScenePreset> {
         .get_or_init(|| {
             BUILTIN_2D_RON
                 .iter()
-                .map(|(id, text)| {
-                    parse_scene_preset_file(text)
-                        .unwrap_or_else(|e| panic!("built-in 2D scene '{id}' is invalid: {e}"))
+                .filter_map(|(id, text)| match parse_scene_preset_file(text) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("Built-in 2D scene '{id}' was skipped: {e}");
+                        None
+                    }
                 })
                 .collect()
         })
@@ -1254,6 +1260,16 @@ pub fn validate_custom_formula(
             message: "The custom WGSL snippet is empty. Define `fn custom_de(p: vec3<f32>) -> Field { ... }`.".into(),
         }]);
     }
+    if let Err(diags) = crate::shaders::validate_custom_snippet(source) {
+        return Err(diags
+            .into_iter()
+            .map(|d| CustomFormulaError {
+                line: d.line.max(1),
+                column: d.column.max(1),
+                message: d.message.trim().to_string(),
+            })
+            .collect());
+    }
     let wrapped = crate::shaders::wrap_custom_formula(source);
     let snippet = source.trim();
     let header_lines = wrapped
@@ -1421,6 +1437,7 @@ fn lerp_lighting(a: &Lighting, b: &Lighting, t: f32) -> Lighting {
 fn lerp_camera(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
     let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
     out.position = lerp3(a.position, b.position, t);
+    out.position_lo = [0.0; 3];
     out.yaw_deg = lerp_angle(a.yaw_deg, b.yaw_deg, t);
     out.pitch_deg = lerp(a.pitch_deg, b.pitch_deg, t);
     out.roll_deg = lerp_angle(a.roll_deg, b.roll_deg, t);

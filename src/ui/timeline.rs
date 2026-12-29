@@ -3,7 +3,6 @@
 use crate::app::*;
 use crate::navigation::NavMode;
 use crate::ui::*;
-use crate::worlds;
 use eframe::egui;
 use egui::{Align, Color32, RichText, Stroke};
 
@@ -20,13 +19,13 @@ impl FractalOdysseyApp {
             .frame(frame)
             .show(ctx, |ui| {
                 self.typing_last_frame = false;
-                let exp_running = self.active_export.as_ref().map(|j| j.handle.is_some()).unwrap_or(false);
                 // ---------------- Recording strip ----------------
-                if self.recording.is_some() {
-                    let (t, n, rec_name) = {
-                        let rec = self.recording.as_ref().unwrap();
-                        (rec.started.elapsed().as_secs_f32(), rec.keys.len(), rec.name.clone())
-                    };
+                if let Some(rec) = self.recording.as_ref() {
+                    let (t, n, rec_name) = (
+                        rec.started.elapsed().as_secs_f32(),
+                        rec.keys.len(),
+                        rec.name.clone(),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("● RECORDING FLIGHT").strong().color(C_DANGER));
                         ui.label(RichText::new(format!("{:.1}s · {n} keyframes · {}", t, truncate_text(&rec_name, 36))).color(C_TEXT));
@@ -55,8 +54,8 @@ impl FractalOdysseyApp {
                 if self.mode != NavMode::Cinematic || self.is_2d() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("CAPTURE STUDIO").family(display_font()).size(17.0).color(C_GOLD));
-                        if exp_running {
-                            let snap = self.active_export.as_ref().unwrap().control.snapshot();
+                        if let Some(job) = self.active_export.as_ref().filter(|j| j.handle.is_some()) {
+                            let snap = job.control.snapshot();
                             ui.label(RichText::new(format!("· {} · {:.0}%", snap.stage, snap.fraction * 100.0)).color(C_TEXT));
                         } else {
                             ui.label(RichText::new("· no export running").color(C_DIM));
@@ -65,8 +64,7 @@ impl FractalOdysseyApp {
                             if button(ui, "Capture Studio…") {
                                 self.open_modal(ctx, Modal::Capture);
                             }
-                            if exp_running {
-                                let job = self.active_export.as_ref().unwrap();
+                            if let Some(job) = self.active_export.as_ref().filter(|j| j.handle.is_some()) {
                                 let paused = job.control.is_paused();
                                 if button(ui, if paused { "Resume" } else { "Pause" }) {
                                     job.control.set_paused(!paused);
@@ -141,7 +139,7 @@ impl FractalOdysseyApp {
                 // Preset morph target: blend the current world toward another
                 // preset at the playhead using the same pure morph function.
                 {
-                    let all = worlds::all_worlds();
+                    let all = self.worlds_cache.clone();
                     let cur = self.preset_morph.clone();
                     let mut from = cur.as_ref().map(|m| m.from.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.active_world_id.clone());
                     if !all.iter().any(|w| w.id == from) { from = all.first().map(|w| w.id.clone()).unwrap_or_default(); }
@@ -184,10 +182,12 @@ impl FractalOdysseyApp {
                         .on_hover_text("Detach the camera from the timeline so you can fly freely, then key the camera at the playhead.")
                         .clicked();
                     if free_edit {
-                        self.timeline.manual_edit = !self.timeline.manual_edit;
-                        if self.timeline.manual_edit {
-                            self.timeline.playing = false;
-                            self.timeline.scene_base = self.scene.clone();
+                        let manual = !self.timeline.manual_edit;
+                        self.dispatch(
+                            ctx,
+                            AppCommand::Timeline(TimelineCommand::SetManualEdit(manual)),
+                        );
+                        if manual {
                             self.velocity = Vec3::ZERO;
                             self.toast("Free camera edit: fly with right-drag/WASD, then press 'Key camera here'.");
                         } else {
@@ -224,8 +224,7 @@ impl FractalOdysseyApp {
                         self.dispatch(ctx, AppCommand::Timeline(TimelineCommand::SaveJourney { name }));
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if exp_running {
-                            let job = self.active_export.as_ref().unwrap();
+                        if let Some(job) = self.active_export.as_ref().filter(|j| j.handle.is_some()) {
                             let snap = job.control.snapshot();
                             ui.label(RichText::new(format!("Export {:.0}%", snap.fraction * 100.0)).color(C_CYAN));
                         }

@@ -12,6 +12,8 @@
 
 use crate::ai::AiProvider;
 use crate::app::*;
+use crate::commands::AppCommand;
+use crate::gpu::{EffectiveRender, GpuUniforms};
 use crate::navigation::NavMode;
 use eframe::egui;
 use glam::Vec3;
@@ -25,6 +27,8 @@ struct TourState {
     dir: PathBuf,
     saved_pos: [f32; 3],
     cam_before: [f32; 3],
+    pan_before: [f64; 2],
+    pan_lo_before: [f32; 2],
     end_done: bool,
 }
 
@@ -81,7 +85,9 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
         return;
     }
     let cell = STATE.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap();
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.is_none() {
         let dir = PathBuf::from(&dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -92,10 +98,14 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
             dir,
             saved_pos: [0.0; 3],
             cam_before: [0.0; 3],
+            pan_before: [0.0; 2],
+            pan_lo_before: [0.0; 2],
             end_done: false,
         });
     }
-    let st = guard.as_mut().unwrap();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
     if st.end_done {
         return;
     }
@@ -275,11 +285,65 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
             app.modal = Modal::None;
             app.preview_2d_scene(0);
             app.enter_mode(ctx, NavMode::FreeFlight);
+            // Deep centre with a non-zero low part, then pan with the real W key.
+            app.scene
+                .camera
+                .set_center_2d_f64(-0.743643887037151, 0.131825904205330);
+            app.scene.fractal.zoom_2d = 20.0;
+            let (cx, cy) = app.scene.camera.center_2d();
+            st.pan_before = [cx.to_f64(), cy.to_f64()];
+            st.pan_lo_before = [
+                app.scene.camera.position_lo[0],
+                app.scene.camera.position_lo[1],
+            ];
+            st.hold_w = true;
+            app.typing_last_frame = false;
             log_line(
                 &st.dir,
                 &format!(
-                    "2D preview: id={} formula={:?} zoom={:.2}",
-                    app.scene.id, app.scene.formula, app.scene.fractal.zoom_2d
+                    "2D preview: id={} formula={:?} zoom={:.2} center={:.12},{:.12} lo={:?}",
+                    app.scene.id,
+                    app.scene.formula,
+                    app.scene.fractal.zoom_2d,
+                    st.pan_before[0],
+                    st.pan_before[1],
+                    st.pan_lo_before
+                ),
+            );
+        }
+        360 => {
+            st.hold_w = false;
+            set_key(ctx, egui::Key::W, false);
+            let (cx, cy) = app.scene.camera.center_2d();
+            let after = [cx.to_f64(), cy.to_f64()];
+            let lo = [
+                app.scene.camera.position_lo[0],
+                app.scene.camera.position_lo[1],
+            ];
+            let eff = EffectiveRender::from_scene(&app.scene, app.settings.remove_flashes, false);
+            let uniforms = GpuUniforms::build(
+                &app.scene,
+                &eff,
+                &app.scene.camera,
+                [640, 360],
+                [0, 0],
+                [640, 360],
+                0,
+                1,
+                0.0,
+            );
+            let uniform_ok = uniforms.misc[0] == lo[0] && uniforms.misc[1] == lo[1];
+            log_line(
+                &st.dir,
+                &format!(
+                    "2D pan result: delta=({:+.3e},{:+.3e}) lo={:?} low_changed={} uniform_misc=({:.9},{:.9}) uniform_ok={}",
+                    after[0] - st.pan_before[0],
+                    after[1] - st.pan_before[1],
+                    lo,
+                    lo != st.pan_lo_before,
+                    uniforms.misc[0],
+                    uniforms.misc[1],
+                    uniform_ok
                 ),
             );
         }
@@ -337,7 +401,18 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
             app.modal = Modal::Gallery;
             log_line(&st.dir, "gallery modal opened");
         }
-        610 => shot(ctx, st, "10_gallery.png"),
+        610 => {
+            log_line(
+                &st.dir,
+                &format!(
+                    "gallery thumbnails: loaded={} failed={} requested={}",
+                    app.gallery_tex.len(),
+                    app.gallery_failed.len(),
+                    app.thumb_requested.len()
+                ),
+            );
+            shot(ctx, st, "10_gallery.png");
+        }
         616 => {
             app.modal = Modal::Capture;
             app.capture_kind = CaptureKind::Still;
@@ -345,12 +420,17 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
             app.cap_height = 540;
             app.cap_samples = 12;
             app.cap_ss = 1;
+            app.cap_tile_size = 256;
             app.cap_path = st.dir.join("tour_still.png").display().to_string();
             app.start_export(ctx);
+            let controls = app
+                .active_export
+                .as_ref()
+                .map(|j| (j.control.tile_size(), j.control.motion_blur_subframes()));
             log_line(
                 &st.dir,
                 &format!(
-                    "still export started: active={}",
+                    "still export started: active={} tile_motion_controls={controls:?}",
                     app.active_export.is_some()
                 ),
             );
@@ -371,18 +451,23 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
         718 => shot(ctx, st, "11_capture_still.png"),
         724 => {
             app.capture_kind = CaptureKind::Video;
-            app.cap_fps = 12;
-            app.cap_duration = 2.0;
-            app.cap_samples = 6;
+            app.cap_fps = 10;
+            app.cap_duration = 1.5;
+            app.cap_samples = 4;
             app.cap_width = 640;
             app.cap_height = 360;
             app.cap_ss = 1;
+            app.cap_motion_blur = 2;
             app.cap_path = st.dir.join("tour_clip.mp4").display().to_string();
             app.start_export(ctx);
+            let controls = app
+                .active_export
+                .as_ref()
+                .map(|j| (j.control.tile_size(), j.control.motion_blur_subframes()));
             log_line(
                 &st.dir,
                 &format!(
-                    "video export started: active={}",
+                    "video export started: active={} tile_motion_controls={controls:?}",
                     app.active_export.is_some()
                 ),
             );
@@ -402,15 +487,38 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
         }
         868 => shot(ctx, st, "12_capture_video.png"),
         874 => {
+            // Accept the request and hold the connection open so Cancel has
+            // time to interrupt a real in-flight read.
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("tour AI test listener");
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    use std::io::Read;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                }
+            });
             app.modal = Modal::Ai;
             app.ai_set_provider(AiProvider::LmStudio);
-            app.ai_base = "http://127.0.0.1:1234/v1".into();
+            app.ai_base = format!("http://127.0.0.1:{port}/v1");
+            app.ai_model = "tour-slow-model".into();
             app.ai_run_task();
             log_line(
                 &st.dir,
+                &format!("AI cancel test started: port={port} busy={}", app.ai_busy),
+            );
+        }
+        880 => {
+            let busy_before = app.ai_busy;
+            app.cancel_ai();
+            log_line(
+                &st.dir,
                 &format!(
-                    "AI request started (no local server expected): busy={}",
-                    app.ai_busy
+                    "AI cancel requested: busy_before={busy_before} status={:?}",
+                    app.ai_status
                 ),
             );
         }
@@ -418,8 +526,8 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
             log_line(
                 &st.dir,
                 &format!(
-                    "AI offline handling: busy={} error={:?}",
-                    app.ai_busy, app.ai_error
+                    "AI cancel result: busy={} status={:?} error={:?}",
+                    app.ai_busy, app.ai_status, app.ai_error
                 ),
             );
         }
@@ -459,20 +567,20 @@ pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
         1065 => shot(ctx, st, "16_white_camera_tab.png"),
         1072 => {
             app.save_project_now();
+            let mut marker = app.settings.clone();
+            marker.ambient_speed = 0.73;
+            app.dispatch(ctx, AppCommand::SetSettings(Box::new(marker)));
             log_line(
                 &st.dir,
                 &format!(
-                    "project saved: last_world={} bookmarks={} journeys={} timeline_keys={}",
-                    app.project.last_world_id,
-                    app.project.bookmarks.len(),
-                    app.project.journeys.len(),
-                    app.timeline.keys.len()
+                    "close autosave marker set: ambient_speed={:.2} dirty={} (close must flush)",
+                    app.settings.ambient_speed, app.project_dirty
                 ),
             );
         }
         1082 => {
             st.end_done = true;
-            log_line(&st.dir, "tour complete");
+            log_line(&st.dir, "tour complete: closing to test autosave on close");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         _ => {}

@@ -800,7 +800,9 @@ impl FractalOdysseyApp {
                 self.toast("Formula changed. The flight was stopped; the partial journey is saved in Journeys.");
             } else {
                 let now = Instant::now();
-                let rec = self.recording.as_mut().unwrap();
+                let Some(rec) = self.recording.as_mut() else {
+                    return;
+                };
                 let t = now.duration_since(rec.started).as_secs_f32();
                 if t - rec.last_t >= 0.05 && rec.keys.len() < 20_000 {
                     let base = &rec.base_scene;
@@ -886,9 +888,9 @@ impl FractalOdysseyApp {
         let dx = inp.right * span * 0.65 * fast * dt;
         let dy = inp.fwd * span * 0.65 * fast * dt;
         if dx != 0.0 || dy != 0.0 {
-            let p = &mut self.scene.camera.position;
-            p[0] = (p[0] + dx).clamp(-8.0, 8.0);
-            p[1] = (p[1] + dy).clamp(-8.0, 8.0);
+            self.scene.camera.pan_2d(dx, dy);
+            self.scene.camera.position[0] = self.scene.camera.position[0].clamp(-8.0, 8.0);
+            self.scene.camera.position[1] = self.scene.camera.position[1].clamp(-8.0, 8.0);
             changed = true;
         }
         let zoom_axis = inp.up;

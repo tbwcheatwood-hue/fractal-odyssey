@@ -71,6 +71,8 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn formula_tab_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let fractal_before = self.scene.fractal.clone();
+        let palette_offset_before = self.scene.palette_offset;
         // A/B stash + blend
         ui.horizontal(|ui| {
             if ui
@@ -261,6 +263,15 @@ impl FractalOdysseyApp {
             );
         }
         self.scene.validate();
+        if self.scene.fractal != fractal_before
+            || self.scene.palette_offset != palette_offset_before
+        {
+            let ctx = ui.ctx().clone();
+            self.dispatch(
+                &ctx,
+                AppCommand::SetFractal(Box::new(self.scene.fractal.clone())),
+            );
+        }
     }
 
     pub(crate) fn load_slot(&mut self, slot: char) {
@@ -296,6 +307,11 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn material_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let palette_before = self.scene.palette;
+        let palette_name_before = self.scene.palette_name.clone();
+        let palette_offset_before = self.scene.palette_offset;
+        let material_before = self.scene.material.clone();
+        let render_before = self.scene.render.clone();
         section(ui, "PALETTE");
         let mut pick_palette: Option<&'static str> = None;
         egui::ComboBox::from_id_salt("palette_combo")
@@ -418,9 +434,39 @@ impl FractalOdysseyApp {
             "Volumetric fog and light shafts",
         );
         self.scene.validate();
+        let ctx = ui.ctx().clone();
+        if self.scene.palette != palette_before || self.scene.palette_name != palette_name_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetPalette {
+                    name: self.scene.palette_name.clone(),
+                    colors: self.scene.palette,
+                },
+            );
+        }
+        if self.scene.palette_offset != palette_offset_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetPaletteOffset(self.scene.palette_offset),
+            );
+        }
+        if self.scene.material != material_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetMaterial(Box::new(self.scene.material.clone())),
+            );
+        }
+        if self.scene.render != render_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetRender(Box::new(self.scene.render.clone())),
+            );
+        }
     }
 
     pub(crate) fn lighting_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let lighting_before = self.scene.lighting.clone();
+        let render_before = self.scene.render.clone();
         let l = &mut self.scene.lighting;
         section(ui, "KEY LIGHT");
         egui::Grid::new("grid_key")
@@ -565,9 +611,25 @@ impl FractalOdysseyApp {
         });
         dim(ui, "Eco quality turns shadows off; Ultra adds one traced reflection. Reduced-motion and flash settings are in Settings.");
         self.scene.validate();
+        let ctx = ui.ctx().clone();
+        if self.scene.lighting != lighting_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetLighting(Box::new(self.scene.lighting.clone())),
+            );
+        }
+        if self.scene.render != render_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetRender(Box::new(self.scene.render.clone())),
+            );
+        }
     }
 
     pub(crate) fn camera_tab_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let settings_before = self.settings.clone();
+        let camera_before = self.scene.camera.clone();
+        let render_before = self.scene.render.clone();
         section(ui, "NAVIGATION");
         dim(ui, self.mode.description());
         let is_2d = self.is_2d();
@@ -744,27 +806,47 @@ impl FractalOdysseyApp {
         let guided_driven = self.mode == NavMode::Guided;
         section(ui, "CAMERA POSE");
         if is_2d {
+            let mut cx = self.scene.camera.position[0];
+            let mut cy = self.scene.camera.position[1];
+            let mut center_changed = false;
             egui::Grid::new("grid_cam2d")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("Centre x").size(12.5).color(C_DIM));
-                    ui.add(
-                        egui::DragValue::new(&mut self.scene.camera.position[0])
-                            .range(-8.0..=8.0)
-                            .speed(0.002)
-                            .max_decimals(6),
-                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut cx)
+                                .range(-8.0..=8.0)
+                                .speed(0.002)
+                                .max_decimals(6),
+                        )
+                        .changed()
+                    {
+                        self.scene.camera.position[0] = cx;
+                        self.scene.camera.position_lo[0] = 0.0;
+                        center_changed = true;
+                    }
                     ui.end_row();
                     ui.label(RichText::new("Centre y").size(12.5).color(C_DIM));
-                    ui.add(
-                        egui::DragValue::new(&mut self.scene.camera.position[1])
-                            .range(-8.0..=8.0)
-                            .speed(0.002)
-                            .max_decimals(6),
-                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut cy)
+                                .range(-8.0..=8.0)
+                                .speed(0.002)
+                                .max_decimals(6),
+                        )
+                        .changed()
+                    {
+                        self.scene.camera.position[1] = cy;
+                        self.scene.camera.position_lo[1] = 0.0;
+                        center_changed = true;
+                    }
                     ui.end_row();
                 });
+            if center_changed {
+                self.scene.camera.sanitize();
+            }
         } else if guided_driven || cinematic_driven || self.mode == NavMode::Orbit {
             let note = if self.mode == NavMode::Guided {
                 "The guided path drives the camera. Press a movement key or 'Take control' to fly manually."
@@ -900,13 +982,37 @@ impl FractalOdysseyApp {
             self.delete_bookmark(i);
         }
         self.scene.validate();
+        let cmd_ctx = ui.ctx().clone();
+        if self.scene.camera != camera_before {
+            self.dispatch(
+                &cmd_ctx,
+                AppCommand::SetCamera(Box::new(self.scene.camera.clone())),
+            );
+        }
+        if self.scene.render != render_before {
+            self.dispatch(
+                &cmd_ctx,
+                AppCommand::SetRender(Box::new(self.scene.render.clone())),
+            );
+        }
+        if self.settings != settings_before {
+            self.dispatch(
+                &cmd_ctx,
+                AppCommand::SetSettings(Box::new(self.settings.clone())),
+            );
+        }
     }
 
     pub(crate) fn animation_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let animation_before = self.scene.animation.clone();
+        let selected_before = self
+            .timeline
+            .selected
+            .and_then(|i| self.timeline.keys.get(i).cloned());
         // ---------------- Preset morph ----------------
         section(ui, "PRESET MORPH");
         {
-            let all = worlds::all_worlds();
+            let all = self.worlds_cache.clone();
             let cur = self.preset_morph.clone();
             let mut from = cur
                 .as_ref()
@@ -1073,6 +1179,13 @@ impl FractalOdysseyApp {
 
         if self.is_2d() {
             self.scene.validate();
+            if self.scene.animation != animation_before {
+                let ctx = ui.ctx().clone();
+                self.dispatch(
+                    &ctx,
+                    AppCommand::SetSceneAnimation(Box::new(self.scene.animation.clone())),
+                );
+            }
             return;
         }
         section(ui, "TIMELINE CHANNELS");
@@ -1178,6 +1291,25 @@ impl FractalOdysseyApp {
             }
         });
         self.scene.validate();
+        let ctx = ui.ctx().clone();
+        if self.scene.animation != animation_before {
+            self.dispatch(
+                &ctx,
+                AppCommand::SetSceneAnimation(Box::new(self.scene.animation.clone())),
+            );
+        }
+        let selected_after = self
+            .timeline
+            .selected
+            .and_then(|i| self.timeline.keys.get(i).cloned());
+        if let Some(key) = selected_after {
+            if selected_before.as_ref() != Some(&key) {
+                self.dispatch(
+                    &ctx,
+                    AppCommand::Timeline(TimelineCommand::ReplaceSelectedKey(Box::new(key))),
+                );
+            }
+        }
     }
 }
 

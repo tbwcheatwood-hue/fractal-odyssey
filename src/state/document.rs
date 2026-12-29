@@ -1,6 +1,6 @@
 //! Serializable scene document contract and persisted document types.
-//! Runtime-only values (pointer capture, hover state, GPU handles) belong in
-//! `RuntimeState`, never here.
+//! Runtime-only values (pointer capture, hover state, GPU handles) live in
+//! the app runtime, never here.
 
 use super::camera::{Bookmark, CameraPose};
 use super::fractal::{FormulaId, FractalParams, Material};
@@ -716,13 +716,12 @@ pub fn parse_scene_json(text: &str) -> Result<ScenePreset, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
     let scene_value = if value.get("kind").and_then(|k| k.as_str()) == Some("fractal-odyssey.scene")
+        || (value.get("scene").is_some() && value.get("kind").is_some())
     {
         value
             .get("scene")
             .cloned()
             .ok_or("Scene file has no 'scene' field.")?
-    } else if value.get("scene").is_some() && value.get("kind").is_some() {
-        value.get("scene").cloned().unwrap()
     } else {
         value
     };

@@ -65,7 +65,7 @@ Quality is part of the pipeline-key stability contract; loop/step budgets are un
 - `LiveRenderer::accumulation_progress()` exposes convergence (0..1) for the HUD badge; the HUD shows sample progress and the converged/moving state.
 - **Post-processing is decoupled** into `post.wgsl` (`cs_post` in compute mode, `vs_blit`/`fs_blit` for the egui viewport blit) reading the accumulated HDR target and `PostUniform`. It performs ACES filmic tone mapping, exposure/contrast/saturation/grading, depth of field (aperture/focus from accumulated depth), screen-space bloom (two soft rings), vignette, film grain and flash limiting. These are post-process approximations, not path tracing.
 - **Not implemented** in the post pass: AgX tone mapping, chromatic aberration. Do not expect those controls in the UI.
-- Shader pipeline cache: requested only when the device exposes `PIPELINE_CACHE`; otherwise compilation is direct. The verified egui device did not enable it (no crash).
+- Shader pipelines are cached in memory per formula/quality key; custom pipelines keep only the latest formula. Persisted pipeline-cache bytes are not loaded or written. Per-dispatch workloads are bounded by `EffectiveRender::bounded_for_dispatch` (pixel × step budget) before uniforms are sent.
 
 ### Formula limits (validated and clamped)
 
@@ -93,7 +93,7 @@ Global clamps: power 2–16 · scale 0.5–4.0 · fold 0.05–3.0 · bailout 1.5
 
 CPU reference helpers (`fractal::DoubleFloat`, `fractal::eval_mandelbrot_deep`) and unit tests verify double-float accuracy past single-precision limits against `f64` for known Mandelbrot points.
 
-**Known gap:** the shader reads the centre's low-order parts from `u.misc.xy`, but `GpuUniforms::build` currently writes zero there because `CameraPose` stores the 2D centre as `f32`. Deep-zoom sharpness is therefore implemented in the shader and reference math, but full deep-zoom panning beyond float32 centre precision needs the camera model and uniform builder to carry the high/low centre. Treat practical deep zoom as limited until that is wired.
+The camera now carries the 2D centre as a double-float (`CameraPose.position` high part plus `position_lo` low residual). 2D drag pan and keyboard pan update both parts with double-float arithmetic, and `GpuUniforms::build` writes the high part to `cam_pos.xy` and the low part to `misc.xy`. Tests cover accumulated sub-f32 pan offsets and uniform wiring.
 
 ## Custom WGSL formulas
 

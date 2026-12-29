@@ -124,6 +124,7 @@ impl CameraKey {
     pub fn to_pose(&self) -> CameraPose {
         CameraPose {
             position: self.position,
+            position_lo: [0.0; 3],
             yaw_deg: self.yaw_deg,
             pitch_deg: self.pitch_deg,
             roll_deg: self.roll_deg,
@@ -178,7 +179,7 @@ pub fn evaluate_keys(keys: &[CameraKey], time: f32) -> Option<EvaluatedKey> {
             light_azimuth_delta: k.light_azimuth_delta,
         });
     }
-    let last = keys.last().unwrap();
+    let last = keys.last()?;
     if time >= last.t {
         return Some(EvaluatedKey {
             pose: last.to_pose(),
@@ -246,6 +247,7 @@ pub fn evaluate_keys(keys: &[CameraKey], time: f32) -> Option<EvaluatedKey> {
     Some(EvaluatedKey {
         pose: CameraPose {
             position: pos,
+            position_lo: [0.0; 3],
             yaw_deg: k0.yaw_deg + dyaw * s,
             pitch_deg: lerp(k0.pitch_deg, k1.pitch_deg),
             roll_deg: lerp(k0.roll_deg, k1.roll_deg),

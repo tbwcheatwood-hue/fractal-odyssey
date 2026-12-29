@@ -10,6 +10,7 @@ use std::time::Duration;
 
 impl FractalOdysseyApp {
     pub(crate) fn settings_modal_ui(&mut self, ctx: &egui::Context) {
+        let settings_before = self.settings.clone();
         let mut open = true;
         let mut reset_all = false;
         egui::Window::new(RichText::new("Settings").family(display_font()).color(C_GOLD))
@@ -145,12 +146,28 @@ impl FractalOdysseyApp {
             });
         if reset_all {
             let old_quality = self.settings.quality;
-            self.settings = AppSettings::default();
+            let defaults = AppSettings::default();
+            self.cap_width = defaults.capture_resolution[0];
+            self.cap_height = defaults.capture_resolution[1];
+            self.cap_samples = defaults.capture_samples;
+            self.cap_ss = defaults.capture_supersample;
+            self.cap_fps = defaults.capture_fps;
+            self.cap_duration = defaults.capture_duration;
+            self.cap_tile_size = crate::pipeline_contract::DEFAULT_EXPORT_TILE;
+            self.cap_motion_blur = 1;
+            self.settings = defaults;
             self.settings.quality = old_quality;
             self.settings.tutorial_seen = true;
             self.project_dirty = true;
             crate::ui::setup_style(ctx, &self.settings);
             self.toast("Settings reset to defaults. Worlds, journeys and bookmarks are unchanged.");
+        }
+        if self.settings != settings_before {
+            let ctx = ctx.clone();
+            self.dispatch(
+                &ctx,
+                AppCommand::SetSettings(Box::new(self.settings.clone())),
+            );
         }
         self.settings.validate();
         if !open {

@@ -6,7 +6,8 @@ use crate::navigation::camera_basis;
 use crate::pipeline_contract::{PipelineEntry, PipelineKey, HDR_FORMAT};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Full combined shader (all built-in formulas plus the post pass). Kept as a
 /// `&'static str` so `export.rs` and the fallback live pipeline can compile it
@@ -58,6 +59,18 @@ pub const FLAG_VOLUMETRIC: u32 = 8;
 pub const FLAG_BLOOM: u32 = 16;
 pub const FLAG_REDUCED_FLASH: u32 = 32;
 pub const FLAG_GHOST: u32 = 64;
+
+/// Maximum estimated pixel × step/iteration work for one compute dispatch.
+/// Larger dispatches lower their per-pixel budgets so a single submission
+/// stays short enough to avoid a GPU timeout (TDR / device loss).
+pub const MAX_DISPATCH_PIXEL_STEPS: u64 = 500_000_000;
+
+/// Estimated pixel × step work for a dispatch of `render_size` pixels.
+pub fn dispatch_pixel_steps(render_size: [u32; 2], steps: u32) -> u64 {
+    (render_size[0].max(1) as u64)
+        .saturating_mul(render_size[1].max(1) as u64)
+        .saturating_mul(steps.max(1) as u64)
+}
 
 /// Effective render budgets for one dispatch. The app downgrades these while
 /// the camera moves and restores them when the camera rests.
@@ -129,6 +142,39 @@ impl EffectiveRender {
         self.fog_steps = ((self.fog_steps as f32 * (0.5 + 0.5 * s)).round() as u32).max(1);
         self.reflect_steps = ((self.reflect_steps as f32 * (0.5 + 0.5 * s)).round() as u32).max(8);
         self
+    }
+
+    /// Cap per-pixel work so `render_size` × work stays inside
+    /// [`MAX_DISPATCH_PIXEL_STEPS`]. Lower pixel counts keep their budgets.
+    pub fn bounded_for_dispatch(mut self, render_size: [u32; 2], is_2d: bool) -> Self {
+        let pixels = (render_size[0].max(1) as u64).saturating_mul(render_size[1].max(1) as u64);
+        let budget = (MAX_DISPATCH_PIXEL_STEPS / pixels.max(1)).max(1) as u32;
+        if is_2d {
+            if self.iterations > budget {
+                self.iterations = budget;
+            }
+        } else if self.max_steps > budget {
+            let ratio = budget as f32 / self.max_steps.max(1) as f32;
+            let scale = |v: u32| ((v as f32 * ratio).floor() as u32).max(1);
+            self.max_steps = budget;
+            self.shadow_steps = scale(self.shadow_steps);
+            self.reflect_steps = scale(self.reflect_steps);
+            self.fog_steps = scale(self.fog_steps);
+            self.ao_steps = scale(self.ao_steps);
+        }
+        self
+    }
+
+    /// Estimated pixel × primary step work after budgeting.
+    pub fn dispatch_work_units(&self, render_size: [u32; 2], is_2d: bool) -> u64 {
+        dispatch_pixel_steps(
+            render_size,
+            if is_2d {
+                self.iterations
+            } else {
+                self.max_steps
+            },
+        )
     }
 }
 
@@ -212,6 +258,8 @@ impl GpuUniforms {
         time: f32,
     ) -> Self {
         let (pos, right, up, fwd, tan_half_fov) = camera_basis(pose);
+        let is_2d = scene.formula.is_2d();
+        let effective = (*effective).bounded_for_dispatch(render_size, is_2d);
         let f = &scene.fractal;
         let m = &scene.material;
         let l = &scene.lighting;
@@ -237,10 +285,16 @@ impl GpuUniforms {
         let kd = dir_from_angles(l.key_azimuth, l.key_elevation);
         let fd = dir_from_angles(l.fill_azimuth, l.fill_elevation);
         let rd = dir_from_angles(l.rim_azimuth, l.rim_elevation);
-        let iterations = if scene.formula.is_2d() {
-            effective.iterations.clamp(8, 512)
+        let iterations = if is_2d {
+            effective.iterations.clamp(1, 512)
         } else {
             effective.iterations.clamp(2, 32)
+        };
+        let (c2x, c2y) = pose.center_2d();
+        let (cam_x, cam_y, lo_x, lo_y) = if is_2d {
+            (c2x.hi, c2y.hi, c2x.lo, c2y.lo)
+        } else {
+            (pos.x, pos.y, 0.0, 0.0)
         };
         // "Reduce bloom" / "Remove flashes" lowers bloom energy while keeping
         // the event flag in the flags word.
@@ -253,7 +307,7 @@ impl GpuUniforms {
             resolution: [render_size[0] as f32, render_size[1] as f32, 0.0, 0.0],
             tile_offset: [tile_offset[0] as f32, tile_offset[1] as f32, 0.0, 0.0],
             target_resolution: [target_size[0] as f32, target_size[1] as f32, 0.0, 0.0],
-            cam_pos: [pos.x, pos.y, pos.z, 0.0],
+            cam_pos: [cam_x, cam_y, pos.z, 0.0],
             cam_right: [right.x, right.y, right.z, 0.0],
             cam_up: [up.x, up.y, up.z, 0.0],
             cam_fwd: [fwd.x, fwd.y, fwd.z, tan_half_fov],
@@ -335,7 +389,8 @@ impl GpuUniforms {
                 effective.flags,
                 scene.formula.gpu_id(),
             ],
-            misc: [0.0; 4],
+            // 2D complex-plane centre low parts; 3D ignores `misc`.
+            misc: [lo_x, lo_y, 0.0, 0.0],
         }
     }
 }
@@ -407,7 +462,6 @@ pub struct LiveRenderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
-    compute_pipeline: wgpu::ComputePipeline,
     blit_pipeline: wgpu::RenderPipeline,
     compute_layout: wgpu::BindGroupLayout,
     compute_pl: wgpu::PipelineLayout,
@@ -419,6 +473,8 @@ pub struct LiveRenderer {
     pub sample_count: u32,
     prev_is_one: bool,
     pub last_dispatch_ms: f32,
+    /// Kept for API compatibility; disk cache persistence is disabled because
+    /// persisted bytes are untrusted input to the unsafe cache constructor.
     pub pipeline_cache: Option<wgpu::PipelineCache>,
     /// Lean formula-specific compute pipelines, compiled on first use and
     /// reused while the formula/quality key stays the same.
@@ -427,6 +483,10 @@ pub struct LiveRenderer {
     pub active_pipeline_key: Option<PipelineKey>,
     /// A validated custom formula: (source hash, complete wrapped WGSL).
     custom_formula: Option<(u64, String)>,
+    /// Set by the device-lost callback; stops further live dispatches.
+    device_lost: Arc<AtomicBool>,
+    /// Latest device-lost reason and message, collected by the app for a toast.
+    device_lost_message: Arc<Mutex<Option<String>>>,
 }
 
 impl LiveRenderer {
@@ -435,11 +495,26 @@ impl LiveRenderer {
         queue: &wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
         target_format: wgpu::TextureFormat,
-        pipeline_cache_data: Option<&[u8]>,
+        _pipeline_cache_data: Option<&[u8]>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fractal-odyssey-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
+        });
+
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let device_lost_message = Arc::new(Mutex::new(None));
+        let lost_flag = Arc::clone(&device_lost);
+        let lost_message = Arc::clone(&device_lost_message);
+        device.set_device_lost_callback(move |reason, message| {
+            lost_flag.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = lost_message.lock() {
+                *slot = Some(if message.trim().is_empty() {
+                    format!("{reason:?}")
+                } else {
+                    format!("{reason:?}: {message}")
+                });
+            }
         });
 
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -519,33 +594,10 @@ impl LiveRenderer {
             push_constant_ranges: &[],
         });
 
-        // Pipeline caches need the optional PIPELINE_CACHE feature. The egui
-        // device does not always enable it, so fall back to ordinary shader
-        // compilation without the cache on those devices.
-        //
-        // SAFETY: the cache data, when supplied, comes only from this same app's
-        // previous PipelineCache::get_data() call. The pipeline cache is only used
-        // here for in-process reuse by wgpu; no untrusted bytes are accepted.
-        let pipeline_cache = if device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-            Some(unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("fo-pipeline-cache"),
-                    data: pipeline_cache_data,
-                    fallback: true,
-                })
-            })
-        } else {
-            None
-        };
-
-        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("fo-compute-pipeline"),
-            layout: Some(&compute_pl),
-            module: &shader,
-            entry_point: Some("cs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: pipeline_cache.as_ref(),
-        });
+        // Disk pipeline-cache persistence is disabled: persisted bytes are
+        // user-writable and must not reach the unsafe pipeline-cache
+        // constructor. Lean pipelines are still cached in memory per variant.
+        let pipeline_cache: Option<wgpu::PipelineCache> = None;
 
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fo-blit-pipeline"),
@@ -594,7 +646,6 @@ impl LiveRenderer {
             device: device.clone(),
             queue: queue.clone(),
             adapter_info,
-            compute_pipeline,
             blit_pipeline,
             compute_layout,
             compute_pl,
@@ -610,19 +661,43 @@ impl LiveRenderer {
             pipelines: HashMap::new(),
             active_pipeline_key: None,
             custom_formula: None,
+            device_lost,
+            device_lost_message,
         }
     }
 
     /// Install (or clear) a validated custom formula. `wrapped` is the full
-    /// WGSL module produced by `shaders::wrap_custom_formula`; errors from
-    /// `shaders::validate_wgsl` should be shown before calling this.
-    pub fn set_custom_formula(&mut self, wrapped: Option<String>) {
-        self.custom_formula = wrapped.map(|src| (crate::shaders::hash_source(&src), src));
+    /// WGSL module produced by `shaders::wrap_custom_formula`. Validation is
+    /// repeated here as the last gate before the live pipeline; on failure the
+    /// active formula is cleared and diagnostics are returned.
+    pub fn set_custom_formula(
+        &mut self,
+        wrapped: Option<String>,
+    ) -> Result<(), Vec<crate::shaders::WgslDiagnostic>> {
+        match wrapped {
+            Some(src) => match crate::shaders::validate_custom_formula_source(&src) {
+                Ok(()) => {
+                    self.custom_formula = Some((crate::shaders::hash_source(&src), src));
+                    Ok(())
+                }
+                Err(diags) => {
+                    self.custom_formula = None;
+                    Err(diags)
+                }
+            },
+            None => {
+                self.custom_formula = None;
+                Ok(())
+            }
+        }
     }
 
-    /// True when a custom formula is active for the live pipeline.
-    pub fn has_custom_formula(&self) -> bool {
-        self.custom_formula.is_some()
+    /// Take the latest device-lost reason, if the callback has fired.
+    pub fn take_device_lost(&mut self) -> Option<String> {
+        self.device_lost_message
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Hash of the active custom formula source, if any. Used by the app to
@@ -706,6 +781,12 @@ impl LiveRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: self.pipeline_cache.as_ref(),
             });
+        // Only the newest custom formula pipeline is kept; built-in variants
+        // stay cached for the lifetime of the renderer.
+        if key.entry == PipelineEntry::Custom {
+            self.pipelines
+                .retain(|existing, _| existing.entry != PipelineEntry::Custom || *existing == key);
+        }
         self.pipelines.insert(key, pipeline);
     }
 
@@ -813,11 +894,17 @@ impl LiveRenderer {
             req.uniforms.resolution[0].round().max(1.0) as u32,
             req.uniforms.resolution[1].round().max(1.0) as u32,
         ];
+        if self.device_lost.load(Ordering::SeqCst) {
+            return size;
+        }
         self.ensure_targets(size);
         let key = self.key_for_uniforms(&req.uniforms);
         let pipeline_changed = self.active_pipeline_key != Some(key);
         self.ensure_pipeline(key);
         self.active_pipeline_key = Some(key);
+        let Some(targets) = self.targets.as_ref() else {
+            return size;
+        };
         let max_samples = req.uniforms.render0[1].round().max(1.0) as u32;
         let reset = req.reset_accum || max_samples != self.sample_count || pipeline_changed;
         if reset {
@@ -833,17 +920,15 @@ impl LiveRenderer {
             self.queue
                 .write_buffer(&self.compute_uniform, 0, bytemuck::bytes_of(&u));
             let bg_index = if self.prev_is_one { 1 } else { 0 };
-            let pipeline = self.pipelines.get(&key).unwrap_or(&self.compute_pipeline);
+            let Some(pipeline) = self.pipelines.get(&key) else {
+                return size;
+            };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fo-live-compute"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(
-                0,
-                &self.targets.as_ref().unwrap().compute_bgs[bg_index],
-                &[],
-            );
+            pass.set_bind_group(0, &targets.compute_bgs[bg_index], &[]);
             pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
             drop(pass);
             self.prev_is_one = !self.prev_is_one;
@@ -853,7 +938,7 @@ impl LiveRenderer {
         // Make sure the post uniform is current even on frames without dispatch.
         self.queue
             .write_buffer(&self.post_uniform, 0, bytemuck::bytes_of(&req.post));
-        let _ = &self.targets.as_ref().unwrap().textures;
+        let _ = &targets.textures;
         size
     }
 
@@ -873,8 +958,9 @@ impl LiveRenderer {
         pass.draw(0..3, 0..1);
     }
 
+    /// Disk cache persistence is disabled; callers get no bytes to write.
     pub fn cache_data(&self) -> Option<Vec<u8>> {
-        self.pipeline_cache.as_ref().and_then(|c| c.get_data())
+        None
     }
 }
 
@@ -910,8 +996,6 @@ impl egui_wgpu::CallbackTrait for FractalCallback {
     }
 }
 
-pub type SharedLiveRenderer = Arc<std::sync::Mutex<LiveRenderer>>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,6 +1014,98 @@ mod tests {
         if let Err(d) = crate::shaders::validate_wgsl(SHADER_SRC) {
             panic!("SHADER_SRC failed naga validation: {d:?}");
         }
+    }
+
+    #[test]
+    fn dispatch_budget_lowers_work_for_large_targets() {
+        let mut scene = ScenePreset::default();
+        scene.render.max_steps = 400;
+        scene.render.shadow_steps = 64;
+        scene.render.reflect_steps = 128;
+        scene.render.fog_steps = 48;
+        scene.render.ao_steps = 12;
+        scene.fractal.iterations = 512;
+        scene.formula = FormulaId::Mandelbrot2D;
+        let eff = EffectiveRender::from_scene(&scene, false, false);
+        let pose = CameraPose::default();
+
+        let small = GpuUniforms::build(
+            &scene,
+            &eff,
+            &pose,
+            [512, 512],
+            [0, 0],
+            [512, 512],
+            0,
+            1,
+            0.0,
+        );
+        assert_eq!(small.render2[0], 512);
+        assert!(dispatch_pixel_steps([512, 512], small.render2[0]) <= MAX_DISPATCH_PIXEL_STEPS);
+
+        let big = GpuUniforms::build(
+            &scene,
+            &eff,
+            &pose,
+            [8192, 8192],
+            [0, 0],
+            [8192, 8192],
+            0,
+            1,
+            0.0,
+        );
+        assert!(big.render2[0] < 512);
+        assert!(dispatch_pixel_steps([8192, 8192], big.render2[0]) <= MAX_DISPATCH_PIXEL_STEPS);
+
+        scene.formula = FormulaId::Mandelbulb;
+        let eff3 = EffectiveRender::from_scene(&scene, false, false);
+        let small3 = eff3.bounded_for_dispatch([512, 512], false);
+        assert_eq!(small3.max_steps, 400);
+        let big3 = GpuUniforms::build(
+            &scene,
+            &eff3,
+            &pose,
+            [8192, 8192],
+            [0, 0],
+            [8192, 8192],
+            0,
+            1,
+            0.0,
+        );
+        assert!(big3.render2[1] < 400);
+        assert!(dispatch_pixel_steps([8192, 8192], big3.render2[1]) <= MAX_DISPATCH_PIXEL_STEPS);
+        assert!(
+            eff3.bounded_for_dispatch([8192, 8192], false)
+                .dispatch_work_units([8192, 8192], false)
+                <= MAX_DISPATCH_PIXEL_STEPS
+        );
+    }
+
+    #[test]
+    fn uniforms_carry_2d_center_low_parts() {
+        let scene = ScenePreset {
+            formula: FormulaId::Mandelbrot2D,
+            ..ScenePreset::default()
+        };
+        let mut pose = CameraPose::default();
+        pose.set_center_2d_f64(-0.743643887037151, 0.131825904205330);
+        let before = pose.clone();
+        pose.pan_2d(1.0e-10, -2.0e-10);
+        assert_eq!(
+            pose.position[0], before.position[0],
+            "offset is below one f32 ulp"
+        );
+        assert!(
+            ((pose.center_2d().0.to_f64() - before.center_2d().0.to_f64()) - 1.0e-10).abs()
+                < 1.0e-15
+        );
+        let eff = EffectiveRender::from_scene(&scene, false, false);
+        let u = GpuUniforms::build(&scene, &eff, &pose, [64, 64], [0, 0], [64, 64], 0, 1, 0.0);
+        assert_eq!(u.cam_pos[0], pose.position[0]);
+        assert_eq!(u.cam_pos[1], pose.position[1]);
+        assert_eq!(u.misc[0], pose.position_lo[0]);
+        assert_eq!(u.misc[1], pose.position_lo[1]);
+        assert!(u.misc[0] != 0.0 || u.misc[1] != 0.0);
     }
 
     #[test]

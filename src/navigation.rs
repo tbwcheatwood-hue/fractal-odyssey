@@ -163,6 +163,7 @@ pub fn look_at_pose(eye: Vec3, target: Vec3, fov_deg: f32, roll_deg: f32) -> Cam
     };
     CameraPose {
         position: [eye.x, eye.y, eye.z],
+        position_lo: [0.0; 3],
         yaw_deg: normalise_deg(yaw.to_degrees()),
         pitch_deg: pitch.to_degrees().clamp(-PITCH_LIMIT_DEG, PITCH_LIMIT_DEG),
         roll_deg: roll,
@@ -573,6 +574,7 @@ mod tests {
             for yaw in [0.0, 45.0, -135.0, 720.0] {
                 let pose = CameraPose {
                     position: [1.0, 2.0, 3.0],
+                    position_lo: [0.0; 3],
                     yaw_deg: yaw,
                     pitch_deg: pitch,
                     roll_deg: 33.0,
@@ -589,6 +591,7 @@ mod tests {
         }
         let bad = CameraPose {
             position: [f32::NAN, 0.0, f32::INFINITY],
+            position_lo: [0.0; 3],
             yaw_deg: f32::NAN,
             pitch_deg: f32::NAN,
             roll_deg: f32::INFINITY,

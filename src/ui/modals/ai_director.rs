@@ -15,6 +15,7 @@ impl FractalOdysseyApp {
         let mut discard = false;
         let mut undo = false;
         let mut new_provider: Option<AiProvider> = None;
+        let mut cancel_request = false;
         egui::Window::new(RichText::new("AI Director · optional local models").family(display_font()).color(C_GOLD))
             .id(Id::new("ai_window"))
             .open(&mut open)
@@ -45,6 +46,9 @@ impl FractalOdysseyApp {
                             }
                         } else if self.ai_pending == AiWorkerKind::Models {
                             ui.spinner();
+                            if ui.button("Cancel").clicked() {
+                                cancel_request = true;
+                            }
                         }
                     });
                     egui::Grid::new("ai_cfg").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -72,7 +76,7 @@ impl FractalOdysseyApp {
                         });
                         ui.end_row();
                         ui.label(RichText::new("Timeout (s)").size(12.5).color(C_DIM));
-                        ui.add_enabled(!self.ai_busy, egui::DragValue::new(&mut self.ai_timeout_s).range(5..=300).speed(1.0));
+                        ui.add_enabled(!self.ai_busy, egui::DragValue::new(&mut self.ai_timeout_s).range(5..=crate::ai::MAX_TIMEOUT_S).speed(1.0));
                         ui.end_row();
                         ui.label(RichText::new("Vision feedback").size(12.5).color(C_DIM));
                         ui.horizontal(|ui| {
@@ -109,6 +113,9 @@ impl FractalOdysseyApp {
                         }
                         if self.ai_busy {
                             ui.spinner();
+                            if ui.button("Cancel").clicked() {
+                                cancel_request = true;
+                            }
                         }
                     });
                     dim(ui, "Journeys are proposed relative to the current camera (4–6 keyframes, total forward travel ≤ 7 units). Other proposals return a preview before anything changes.");
@@ -209,6 +216,9 @@ impl FractalOdysseyApp {
         }
         if run_task {
             self.ai_run_task();
+        }
+        if cancel_request {
+            self.cancel_ai();
         }
         if apply {
             self.ai_apply_proposal(ctx);

@@ -6,6 +6,7 @@ use super::camera::{Bookmark, CameraPose};
 use super::fractal::{FormulaId, FractalParams, Material};
 use super::render::{Lighting, QualityPreset, RenderSettings, SceneAnimation};
 use super::timeline::{CameraKey, Journey};
+use crate::ai::AiProvider;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -144,6 +145,9 @@ pub struct ScenePreset {
     pub tags: Vec<String>,
     /// True for experimental combinations created by blending or random generation.
     pub experimental: bool,
+    /// Optional AI Fractal Lab genome or custom WGSL specification.
+    #[serde(default)]
+    pub ai_fractal: Option<crate::ai_fractal::AiFractalSpec>,
 }
 
 impl Default for ScenePreset {
@@ -172,6 +176,7 @@ impl Default for ScenePreset {
             animation: SceneAnimation::default(),
             tags: Vec::new(),
             experimental: false,
+            ai_fractal: None,
         }
     }
 }
@@ -210,8 +215,12 @@ impl ScenePreset {
             }
         }
         self.palette_offset = clamp_finite(self.palette_offset, -64.0, 64.0, 0.0);
+        let ai_before = self.ai_fractal.clone();
+        if let Some(spec) = &mut self.ai_fractal {
+            spec.sanitize();
+        }
 
-        let labels: [(&str, bool); 8] = [
+        let labels: [(&str, bool); 9] = [
             ("fractal parameters", self.fractal != before.fractal),
             ("material", self.material != before.material),
             ("lighting", self.lighting != before.lighting),
@@ -223,6 +232,7 @@ impl ScenePreset {
                 "palette offset",
                 self.palette_offset != before.palette_offset,
             ),
+            ("AI fractal spec", self.ai_fractal != ai_before),
         ];
         for (label, changed) in labels {
             if changed {
@@ -308,6 +318,7 @@ impl ScenePreset {
         out.lighting.contrast = lerp(a.lighting.contrast, b.lighting.contrast);
         out.lighting.bloom_strength = lerp(a.lighting.bloom_strength, b.lighting.bloom_strength);
         out.camera = a.camera.clone();
+        out.ai_fractal = None;
         out.id = format!(
             "blend-{}",
             short_hash(&format!("{}-{}-{}", a.id, b.id, (t * 1000.0) as i32))
@@ -509,6 +520,12 @@ pub struct AppSettings {
     pub capture_duration: f32,
     pub capture_samples: u32,
     pub capture_supersample: u32,
+    pub ai_provider: AiProvider,
+    pub ai_base: String,
+    pub ai_model: String,
+    pub ai_allow_remote: bool,
+    pub ai_ca_cert_path: String,
+    pub ai_timeout_s: u64,
 }
 
 impl Default for AppSettings {
@@ -542,6 +559,12 @@ impl Default for AppSettings {
             capture_duration: 8.0,
             capture_samples: 16,
             capture_supersample: 1,
+            ai_provider: AiProvider::LmStudio,
+            ai_base: AiProvider::LmStudio.default_base().into(),
+            ai_model: AiProvider::LmStudio.default_model().into(),
+            ai_allow_remote: false,
+            ai_ca_cert_path: String::new(),
+            ai_timeout_s: crate::ai::DEFAULT_TIMEOUT_S,
         }
     }
 }
@@ -560,6 +583,10 @@ impl AppSettings {
         self.capture_duration = clamp_finite(self.capture_duration, 1.0, 120.0, 8.0);
         self.capture_samples = self.capture_samples.clamp(1, 128);
         self.capture_supersample = self.capture_supersample.clamp(1, 3);
+        self.ai_base = self.ai_base.trim().chars().take(512).collect();
+        self.ai_model = self.ai_model.trim().chars().take(256).collect();
+        self.ai_ca_cert_path = self.ai_ca_cert_path.trim().chars().take(512).collect();
+        self.ai_timeout_s = self.ai_timeout_s.clamp(5, crate::ai::MAX_TIMEOUT_S);
         self.bindings.validate();
         if self.reduce_bloom {
             self.remove_flashes = true;

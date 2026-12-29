@@ -303,7 +303,7 @@ fn model_discovery_handles_openai_ollama_and_llamacpp_shapes() {
 }
 
 #[test]
-fn remote_and_https_endpoints_are_rejected_before_connecting() {
+fn remote_and_https_endpoints_are_rejected_by_default_and_allowed_when_opted_in() {
     for base in [
         "https://example.com/v1",
         "http://192.168.1.50:1234/v1",
@@ -324,6 +324,41 @@ fn remote_and_https_endpoints_are_rejected_before_connecting() {
         assert!(!models_err.trim().is_empty());
     }
     assert!(ai::fetch_models(AiProvider::LmStudio, "https://example.com").is_err());
+
+    // Opt-in validation accepts LAN and HTTPS cloud URLs without connecting.
+    for base in ["https://example.com/v1", "http://192.168.1.50:1234/v1"] {
+        ai::validate_endpoint(base, true).expect("opt-in endpoint must validate");
+        ai::validate_endpoint(base, false).expect_err("default stays loopback-only");
+    }
+    assert!(ai::validate_endpoint("not-a-url", true).is_err());
+    assert!(ai::validate_endpoint("http://user@127.0.0.1:1234/v1", true).is_err());
+
+    // The opt-in flag also reaches real loopback requests and model discovery.
+    let server = common::spawn_http_server(vec![(200, openai_response(&palette_proposal_json()))]);
+    let mut req = AiRequest::new(
+        AiProvider::LmStudio,
+        format!("{}/v1", server.base_url),
+        "m",
+        AiTask::Palette,
+        scene(),
+    );
+    req.allow_remote = true;
+    assert!(request_proposal(&req).is_ok());
+    server.finish();
+
+    let listing = json!({"data": [{"id": "qwen2.5"}]}).to_string();
+    let server = common::spawn_http_server(vec![(200, listing)]);
+    let models = ai::fetch_models_with_config_cancel_policy(
+        AiProvider::LmStudio,
+        &format!("{}/v1", server.base_url),
+        "",
+        5,
+        true,
+        None,
+    )
+    .expect("opt-in model discovery works");
+    assert_eq!(models, vec!["qwen2.5"]);
+    server.finish();
 }
 
 #[test]

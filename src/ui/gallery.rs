@@ -121,6 +121,9 @@ impl FractalOdysseyApp {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(if w.custom { "★" } else { "◆" }).color(if w.custom { C_GOLD } else { C_VIOLET }).size(11.0));
                                         ui.label(RichText::new(truncate_text(&w.name, 30)).family(display_font()).size(16.5).color(C_TEXT));
+                                        if w.scene.ai_fractal.is_some() {
+                                            ui.label(RichText::new("AI").strong().size(10.5).color(C_BG).background_color(C_CYAN));
+                                        }
                                     });
                                     let meta = format!(
                                         "{} · {}",

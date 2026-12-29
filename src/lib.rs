@@ -12,6 +12,7 @@
 //! - `app` + `ui*`: desktop state, navigation runtime, timeline, capture jobs and interface.
 
 pub mod ai;
+pub mod ai_fractal;
 pub mod app;
 pub mod commands;
 pub mod export;

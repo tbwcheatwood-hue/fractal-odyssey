@@ -103,6 +103,12 @@ impl FractalOdysseyApp {
         if modal == Modal::Ai && self.ai_models.is_empty() && !self.ai_busy {
             self.ai_fetch_models();
         }
+        if modal == Modal::AiLab {
+            self.ai_lab_refresh_saved();
+            if self.ai_models.is_empty() && !self.ai_busy {
+                self.ai_fetch_models();
+            }
+        }
         self.modal = modal;
         self.typing_last_frame = false;
         if modal == Modal::Tutorial {

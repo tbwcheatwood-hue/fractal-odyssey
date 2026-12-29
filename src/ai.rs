@@ -2,7 +2,9 @@
 //!
 //! Supports any OpenAI-compatible local endpoint (`/v1/chat/completions` and
 //! `/v1/models`; LM Studio and llama.cpp server), plus native Ollama
-//! (`/api/chat`, `/api/tags`). Only local loopback HTTP endpoints are allowed.
+//! (`/api/chat`, `/api/tags`). Local loopback HTTP endpoints are allowed by
+//! default. LAN, HTTPS and cloud endpoints are blocked unless the user opts in
+//! with `allow_remote` (enabled from the AI Director and AI Lab UI).
 //! The AI only proposes bounded data: every proposed palette, material, light,
 //! parameter set, camera, scene patch or camera keyframe is validated against
 //! the deterministic scene schema before it is shown, and nothing is applied
@@ -22,7 +24,7 @@ use serde_json::{json, Value};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Maximum width of the viewport image attached in VLM mode.
@@ -68,10 +70,11 @@ fn check_cancel(cancel: Option<&AiCancel>) -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProvider {
     /// Any OpenAI-compatible local server: LM Studio, llama.cpp server, etc.
+    #[default]
     LmStudio,
     /// Native Ollama API (`/api/chat`, `/api/tags`).
     Ollama,
@@ -221,15 +224,54 @@ pub fn clamp_timeout_s(timeout_s: u64) -> u64 {
     timeout_s.clamp(1, MAX_TIMEOUT_S)
 }
 
-fn split_url(url: &str) -> Result<(String, u16, String), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UrlScheme {
+    Http,
+    Https,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedUrl {
+    scheme: UrlScheme,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedUrl {
+    fn is_https(&self) -> bool {
+        self.scheme == UrlScheme::Https
+    }
+}
+
+fn split_url(url: &str, allow_remote: bool) -> Result<ParsedUrl, String> {
     let trimmed = url.trim().trim_end_matches('/');
-    let rest = trimmed.strip_prefix("http://").ok_or(
-        "Only local http:// endpoints are supported (for example http://127.0.0.1:1234/v1).",
-    )?;
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+        (UrlScheme::Http, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        (UrlScheme::Https, rest)
+    } else {
+        return Err(
+            "Only http:// and https:// endpoint URLs are supported (for example http://127.0.0.1:1234/v1)."
+                .into(),
+        );
+    };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
+    if authority.contains('@') {
+        return Err("Endpoint URLs must not include credentials (user@host).".into());
+    }
+    if authority.contains('?')
+        || authority.contains('#')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid endpoint URL authority.".into());
+    }
+    let default_port = if scheme == UrlScheme::Https { 443 } else { 80 };
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped
             .find(']')
@@ -240,11 +282,13 @@ fn split_url(url: &str) -> Result<(String, u16, String), String> {
             p.parse::<u16>()
                 .map_err(|_| "Invalid port in endpoint URL.")?
         } else if tail.is_empty() {
-            80
+            default_port
         } else {
             return Err("Invalid endpoint URL authority.".into());
         };
         (host, port)
+    } else if authority.matches(':').count() > 1 {
+        return Err("IPv6 endpoint hosts must be enclosed in brackets.".into());
     } else {
         match authority.rsplit_once(':') {
             Some((h, p)) => (
@@ -252,22 +296,326 @@ fn split_url(url: &str) -> Result<(String, u16, String), String> {
                 p.parse::<u16>()
                     .map_err(|_| "Invalid port in endpoint URL.")?,
             ),
-            None => (authority.to_string(), 80),
+            None => (authority.to_string(), default_port),
         }
     };
     if host.is_empty() {
         return Err("Endpoint URL has no host.".into());
     }
+    if port == 0 {
+        return Err("Invalid port in endpoint URL.".into());
+    }
     let bare = host
         .trim_matches(|c| c == '[' || c == ']')
         .to_ascii_lowercase();
-    let loopback = bare == "localhost" || bare == "127.0.0.1" || bare == "::1";
-    if !loopback {
+    let loopback = matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1");
+    if !allow_remote {
+        if scheme == UrlScheme::Https {
+            return Err(format!(
+                "HTTPS endpoint '{host}' is not allowed in loopback-only mode. Enable 'Allow remote endpoints' to use LAN, HTTPS or cloud endpoints."
+            ));
+        }
+        if !loopback {
+            return Err(format!(
+                "Only local loopback endpoints are supported (localhost, 127.0.0.1 or ::1); '{host}' is not allowed. Enable 'Allow remote endpoints' to use LAN, HTTPS or cloud endpoints."
+            ));
+        }
+    }
+    Ok(ParsedUrl {
+        scheme,
+        host,
+        port,
+        path: path.to_string(),
+    })
+}
+
+/// Validate an endpoint base URL under the chosen network policy without
+/// opening a connection. Loopback-only is the default policy.
+pub fn validate_endpoint(url: &str, allow_remote: bool) -> Result<(), String> {
+    split_url(url, allow_remote).map(|_| ())
+}
+
+/// Return the host and port of an endpoint URL without any path or query.
+/// Invalid URLs return a fixed placeholder so credentials are never shown.
+pub fn endpoint_host_label(url: &str) -> String {
+    let Ok(parsed) = split_url(url, true) else {
+        return "(invalid endpoint)".to_string();
+    };
+    if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    }
+}
+
+/// Remove a secret value from text before it is shown in a log or message.
+pub fn redact_secret(text: &str, secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[hidden]")
+    }
+}
+
+/// Format one request log entry. The entry keeps only a host label, a short
+/// status and a short detail. API keys never enter this function.
+pub fn format_request_log(host: &str, ok: bool, elapsed_ms: u64, detail: &str) -> String {
+    let status = if ok {
+        format!("OK · {elapsed_ms} ms")
+    } else {
+        format!("FAILED · {elapsed_ms} ms")
+    };
+    let detail: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    let detail = detail.trim();
+    if ok || detail.is_empty() {
+        format!("{host} · {status}")
+    } else {
+        format!("{host} · {status} · {detail}")
+    }
+}
+
+/// Test an endpoint in plain stages and return a human-readable result.
+/// Reports DNS, TCP, TLS and authentication problems separately.
+#[allow(clippy::too_many_arguments)]
+pub fn test_connection(
+    provider: AiProvider,
+    base_url: &str,
+    api_key: &str,
+    timeout_s: u64,
+    allow_remote: bool,
+    ca_cert_path: Option<&str>,
+    cancel: Option<&AiCancel>,
+) -> Result<String, String> {
+    check_cancel(cancel)?;
+    validate_endpoint_and_ca(base_url, allow_remote, ca_cert_path)?;
+    let label = endpoint_host_label(base_url);
+    match fetch_models_with_config_cancel_full(
+        provider,
+        base_url,
+        api_key,
+        timeout_s.min(30),
+        allow_remote,
+        ca_cert_path,
+        cancel,
+    ) {
+        Ok(models) => Ok(format!(
+            "Connection OK · {label} · {} model(s) available.",
+            models.len()
+        )),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("tls") || lower.contains("certificate") {
+                Err(format!("TLS handshake failed for {label}: {err}"))
+            } else if lower.contains("cannot resolve") {
+                Err(format!("DNS lookup failed for {label}: {err}"))
+            } else if lower.contains("could not connect") {
+                Err(format!("TCP connection failed for {label}: {err}"))
+            } else if err.contains("HTTP 401") || err.contains("HTTP 403") {
+                Err(format!("Authentication failed for {label}: {err}"))
+            } else {
+                Err(format!("Server error for {label}: {err}"))
+            }
+        }
+    }
+}
+
+/// Parse and validate a URL plus an optional custom CA file for HTTPS. A
+/// custom CA is only valid when remote access is enabled and only used for
+/// HTTPS URLs.
+fn validate_endpoint_and_ca(
+    url: &str,
+    allow_remote: bool,
+    ca_cert_path: Option<&str>,
+) -> Result<ParsedUrl, String> {
+    let parsed = split_url(url, allow_remote)?;
+    if parsed.is_https() {
+        if let Some(path) = ca_cert_path.map(str::trim).filter(|p| !p.is_empty()) {
+            if !allow_remote {
+                return Err(
+                    "A custom CA certificate requires 'Allow LAN, HTTPS and cloud endpoints' to be enabled."
+                        .into(),
+                );
+            }
+            validate_ca_certificate(path)?;
+        }
+    }
+    Ok(parsed)
+}
+
+/// Validate the endpoint and an optional custom PEM CA certificate file under
+/// the chosen policy without opening a connection.
+pub fn validate_endpoint_with_ca(
+    url: &str,
+    allow_remote: bool,
+    ca_cert_path: Option<&str>,
+) -> Result<(), String> {
+    validate_endpoint_and_ca(url, allow_remote, ca_cert_path).map(|_| ())
+}
+
+/// Largest accepted custom CA certificate file (1 MiB).
+const MAX_CA_CERT_BYTES: u64 = 1024 * 1024;
+
+/// Parse one or more PEM-encoded certificates. Only public certificate blocks
+/// are accepted; private keys and other PEM blocks are ignored.
+fn parse_pem_certificates(
+    pem: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    for block in pem.split(BEGIN).skip(1) {
+        let end = block
+            .find(END)
+            .ok_or("Custom CA certificate file has an unterminated PEM certificate block.")?;
+        let b64: String = block[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let der = BASE64
+            .decode(b64.as_bytes())
+            .map_err(|e| format!("Custom CA certificate is not valid base64: {e}"))?;
+        if der.is_empty() {
+            return Err("Custom CA certificate block is empty.".into());
+        }
+        certs.push(rustls::pki_types::CertificateDer::from(der));
+    }
+    if certs.is_empty() {
+        return Err(
+            "Custom CA certificate file contains no PEM certificates (expected -----BEGIN CERTIFICATE-----)."
+                .into(),
+        );
+    }
+    Ok(certs)
+}
+
+/// Validate a custom CA certificate file without opening a connection.
+/// The file must be a readable PEM bundle of at most 1 MiB.
+pub fn validate_ca_certificate(path: &str) -> Result<(), String> {
+    load_ca_certificates(path).map(|_| ())
+}
+
+fn load_ca_certificates(
+    path: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Custom CA certificate path is empty.".into());
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot read custom CA certificate '{path}': {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("Custom CA certificate '{path}' is not a file."));
+    }
+    if meta.len() > MAX_CA_CERT_BYTES {
         return Err(format!(
-            "Only local loopback endpoints are supported (localhost, 127.0.0.1 or ::1); '{host}' is not allowed."
+            "Custom CA certificate '{path}' is too large (limit {MAX_CA_CERT_BYTES} bytes)."
         ));
     }
-    Ok((host, port, path.to_string()))
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Cannot read custom CA certificate '{path}': {e}"))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("Custom CA certificate '{path}' is not valid UTF-8 PEM text."))?;
+    parse_pem_certificates(text)
+}
+
+fn build_tls_config(
+    extra_certs: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in extra_certs {
+        roots
+            .add(cert.clone())
+            .map_err(|e| format!("Custom CA certificate is not a valid root certificate: {e}"))?;
+    }
+    // The ring provider is used instead of the default aws-lc-rs provider
+    // to keep the TLS dependency small and buildable without CMake.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS configuration failed: {e}"))?;
+    let config = versions.with_root_certificates(roots).with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Build a TLS client configuration. Public roots are always trusted. When the
+/// user opted in and supplied a PEM CA file, those roots are added on top of the
+/// public roots so trusted LAN HTTPS servers can be used.
+fn tls_config(ca_cert_path: Option<&str>) -> Result<Arc<rustls::ClientConfig>, String> {
+    static BASE: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    match ca_cert_path.map(str::trim).filter(|p| !p.is_empty()) {
+        None => BASE.get_or_init(|| build_tls_config(&[])).clone(),
+        Some(path) => {
+            let certs = load_ca_certificates(path)?;
+            build_tls_config(&certs)
+        }
+    }
+}
+
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HttpStream::Plain(stream) => stream.read(buf),
+            HttpStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HttpStream::Plain(stream) => stream.write(buf),
+            HttpStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HttpStream::Plain(stream) => stream.flush(),
+            HttpStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn connect_tls(
+    mut tcp: TcpStream,
+    host: &str,
+    config: Arc<rustls::ClientConfig>,
+    deadline: Instant,
+    cancel: Option<&AiCancel>,
+) -> Result<HttpStream, String> {
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| format!("Invalid TLS server name '{host}': {e}"))?;
+    let mut conn = rustls::ClientConnection::new(config, server_name)
+        .map_err(|e| format!("TLS setup failed for '{host}': {e}"))?;
+    loop {
+        check_cancel(cancel)?;
+        match conn.complete_io(&mut tcp) {
+            Ok(_) => break,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                check_cancel(cancel)?;
+                if Instant::now() >= deadline {
+                    return Err(format!("TLS handshake with '{host}' timed out."));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("TLS handshake with '{host}' failed: {e}")),
+        }
+    }
+    Ok(HttpStream::Tls(Box::new(rustls::StreamOwned::new(
+        conn, tcp,
+    ))))
 }
 
 fn authority_for_connect(host: &str, port: u16) -> String {
@@ -356,8 +704,8 @@ fn connect_any(
     }
 }
 
-fn read_http_response(
-    stream: &mut TcpStream,
+fn read_http_response<S: Read>(
+    stream: &mut S,
     deadline: Instant,
     cancel: Option<&AiCancel>,
 ) -> Result<Vec<u8>, String> {
@@ -466,34 +814,66 @@ fn build_request_head(
     head
 }
 
+#[allow(clippy::too_many_arguments)]
 fn http_request_with(
     method: &str,
     url: &str,
     body: Option<&str>,
     timeout_s: u64,
     api_key: &str,
+    allow_remote: bool,
+    ca_cert_path: Option<&str>,
     cancel: Option<&AiCancel>,
 ) -> Result<String, String> {
     check_cancel(cancel)?;
-    let (host, port, path) = split_url(url)?;
-    let addr_str = authority_for_connect(&host, port);
+    let parsed = validate_endpoint_and_ca(url, allow_remote, ca_cert_path)?;
+    let ca_cert_path = if parsed.is_https() {
+        ca_cert_path.map(str::trim).filter(|p| !p.is_empty())
+    } else {
+        None
+    };
+    let addr_str = authority_for_connect(&parsed.host, parsed.port);
     let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&addr_str)
         .map_err(|e| format!("Cannot resolve {addr_str}: {e}"))?
         .collect();
     if addrs.is_empty() {
         return Err(format!("No address for {addr_str}"));
     }
-    let mut stream = connect_any(&addrs, &addr_str, CONNECT_TIMEOUT, cancel)?;
     let timeout = clamp_timeout_s(timeout_s);
-    let _ = stream.set_read_timeout(Some(POLL_INTERVAL));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let tcp = connect_any(&addrs, &addr_str, CONNECT_TIMEOUT, cancel)?;
+    let _ = tcp.set_read_timeout(Some(POLL_INTERVAL));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut stream = if parsed.is_https() {
+        connect_tls(
+            tcp,
+            &parsed.host,
+            tls_config(ca_cert_path)?,
+            deadline,
+            cancel,
+        )?
+    } else {
+        HttpStream::Plain(tcp)
+    };
     let body_bytes = body.unwrap_or("").as_bytes();
     let content_length = if body.is_some() {
         Some(body_bytes.len())
     } else {
         None
     };
-    let head = build_request_head(method, &path, &host, port, content_length, api_key);
+    let host_header = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    let head = build_request_head(
+        method,
+        &parsed.path,
+        &host_header,
+        parsed.port,
+        content_length,
+        api_key,
+    );
     let mut req_bytes = head.into_bytes();
     if body.is_some() {
         req_bytes.extend_from_slice(body_bytes);
@@ -503,7 +883,6 @@ fn http_request_with(
         .write_all(&req_bytes)
         .map_err(|e| format!("HTTP write failed: {e}"))?;
     check_cancel(cancel)?;
-    let deadline = Instant::now() + Duration::from_secs(timeout);
     let raw = read_http_response(&mut stream, deadline, cancel)?;
     let split = raw
         .windows(4)
@@ -616,6 +995,7 @@ pub fn fetch_models_with_config(
 }
 
 /// Fetch model identifiers with timeout, optional API key and cancellation.
+/// Keeps the default loopback-only endpoint policy.
 pub fn fetch_models_with_config_cancel(
     provider: AiProvider,
     base_url: &str,
@@ -623,12 +1003,57 @@ pub fn fetch_models_with_config_cancel(
     timeout_s: u64,
     cancel: Option<&AiCancel>,
 ) -> Result<Vec<String>, String> {
+    fetch_models_with_config_cancel_policy(provider, base_url, api_key, timeout_s, false, cancel)
+}
+
+/// Fetch model identifiers with an explicit endpoint policy. Set `allow_remote`
+/// to true only after the user opts in to LAN, HTTPS or cloud endpoints.
+pub fn fetch_models_with_config_cancel_policy(
+    provider: AiProvider,
+    base_url: &str,
+    api_key: &str,
+    timeout_s: u64,
+    allow_remote: bool,
+    cancel: Option<&AiCancel>,
+) -> Result<Vec<String>, String> {
+    fetch_models_with_config_cancel_full(
+        provider,
+        base_url,
+        api_key,
+        timeout_s,
+        allow_remote,
+        None,
+        cancel,
+    )
+}
+
+/// Fetch model identifiers with an explicit endpoint policy and an optional
+/// custom PEM CA certificate path for opted-in HTTPS endpoints.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_models_with_config_cancel_full(
+    provider: AiProvider,
+    base_url: &str,
+    api_key: &str,
+    timeout_s: u64,
+    allow_remote: bool,
+    ca_cert_path: Option<&str>,
+    cancel: Option<&AiCancel>,
+) -> Result<Vec<String>, String> {
     check_cancel(cancel)?;
     let timeout = clamp_timeout_s(timeout_s).min(30);
     match provider {
         AiProvider::LmStudio => {
             let url = models_url(provider, base_url);
-            let text = http_request_with("GET", &url, None, timeout, api_key, cancel)?;
+            let text = http_request_with(
+                "GET",
+                &url,
+                None,
+                timeout,
+                api_key,
+                allow_remote,
+                ca_cert_path,
+                cancel,
+            )?;
             let v: Value =
                 serde_json::from_str(&text).map_err(|e| format!("Invalid model list JSON: {e}"))?;
             let list = parse_model_list(&v);
@@ -640,7 +1065,16 @@ pub fn fetch_models_with_config_cancel(
         }
         AiProvider::Ollama => {
             let native = models_url(provider, base_url);
-            match http_request_with("GET", &native, None, timeout, api_key, cancel) {
+            match http_request_with(
+                "GET",
+                &native,
+                None,
+                timeout,
+                api_key,
+                allow_remote,
+                ca_cert_path,
+                cancel,
+            ) {
                 Ok(text) => {
                     let v: Value = serde_json::from_str(&text)
                         .map_err(|e| format!("Invalid model list JSON: {e}"))?;
@@ -658,7 +1092,16 @@ pub fn fetch_models_with_config_cancel(
                     // Fall back to the OpenAI-compatible endpoint when the
                     // server exposes only /v1/models (some Ollama proxies).
                     let fallback = format!("{}/models", openai_base(base_url));
-                    match http_request_with("GET", &fallback, None, timeout, api_key, cancel) {
+                    match http_request_with(
+                        "GET",
+                        &fallback,
+                        None,
+                        timeout,
+                        api_key,
+                        allow_remote,
+                        ca_cert_path,
+                        cancel,
+                    ) {
                         Ok(text) => {
                             let v: Value = serde_json::from_str(&text)
                                 .map_err(|e| format!("Invalid model list JSON: {e}"))?;
@@ -760,6 +1203,11 @@ pub struct AiRequest {
     pub timeout_s: u64,
     /// Optional downscaled viewport PNG for VLM feedback mode.
     pub vision_png: Option<Vec<u8>>,
+    /// Opt-in to LAN, HTTPS or cloud endpoints. Defaults to false (loopback
+    /// HTTP only).
+    pub allow_remote: bool,
+    /// Optional PEM CA certificate file trusted for opted-in HTTPS endpoints.
+    pub ca_cert_path: Option<String>,
 }
 
 impl AiRequest {
@@ -780,6 +1228,8 @@ impl AiRequest {
             api_key: String::new(),
             timeout_s: DEFAULT_TIMEOUT_S,
             vision_png: None,
+            allow_remote: false,
+            ca_cert_path: None,
         }
     }
 }
@@ -846,9 +1296,28 @@ pub fn vision_base64(png: &[u8]) -> String {
 /// Build the JSON request body for a chat call. Pure and unit-testable.
 pub fn build_chat_body(req: &AiRequest, user_text: &str) -> Value {
     let sys = system_prompt(req.task, req.vision_png.is_some());
-    match req.provider {
+    build_raw_chat_body(
+        req.provider,
+        &req.model,
+        &sys,
+        user_text,
+        req.vision_png.as_deref(),
+    )
+}
+
+/// Build a chat request body with an explicit system prompt. Used by the AI
+/// Fractal Lab for compact JSON-only genome and WGSL prompts. Pure and
+/// unit-testable.
+pub fn build_raw_chat_body(
+    provider: AiProvider,
+    model: &str,
+    system: &str,
+    user_text: &str,
+    vision_png: Option<&[u8]>,
+) -> Value {
+    match provider {
         AiProvider::LmStudio => {
-            let user_content = if let Some(png) = &req.vision_png {
+            let user_content = if let Some(png) = vision_png {
                 json!([
                     {"type": "text", "text": user_text},
                     {"type": "image_url", "image_url": {"url": vision_data_url(png)}}
@@ -857,26 +1326,26 @@ pub fn build_chat_body(req: &AiRequest, user_text: &str) -> Value {
                 json!(user_text)
             };
             json!({
-                "model": req.model,
+                "model": model,
                 "messages": [
-                    {"role": "system", "content": sys},
+                    {"role": "system", "content": system},
                     {"role": "user", "content": user_content}
                 ],
                 "temperature": 0.5,
-                "max_tokens": 1800,
+                "max_tokens": 2400,
                 "stream": false,
                 "response_format": {"type": "json_object"}
             })
         }
         AiProvider::Ollama => {
             let mut user_msg = json!({"role": "user", "content": user_text});
-            if let Some(png) = &req.vision_png {
+            if let Some(png) = vision_png {
                 user_msg["images"] = json!([vision_base64(png)]);
             }
             json!({
-                "model": req.model,
+                "model": model,
                 "messages": [
-                    {"role": "system", "content": sys},
+                    {"role": "system", "content": system},
                     user_msg
                 ],
                 "stream": false,
@@ -885,6 +1354,50 @@ pub fn build_chat_body(req: &AiRequest, user_text: &str) -> Value {
             })
         }
     }
+}
+
+/// Send a raw system+user chat request to the configured provider.
+/// Blocks; call from a worker thread. Keeps the same response limits, optional
+/// API key, endpoint policy and cancellation behavior as the AI Director.
+#[allow(clippy::too_many_arguments)]
+pub fn request_raw_chat(
+    provider: AiProvider,
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    timeout_s: u64,
+    system: &str,
+    user_text: &str,
+    vision_png: Option<&[u8]>,
+    allow_remote: bool,
+    ca_cert_path: Option<&str>,
+    cancel: Option<&AiCancel>,
+) -> Result<String, String> {
+    check_cancel(cancel)?;
+    let url = chat_url(provider, base_url);
+    let body = build_raw_chat_body(provider, model, system, user_text, vision_png);
+    let response = http_request_with(
+        "POST",
+        &url,
+        Some(&body.to_string()),
+        clamp_timeout_s(timeout_s),
+        api_key,
+        allow_remote,
+        ca_cert_path,
+        cancel,
+    )?;
+    check_cancel(cancel)?;
+    let parsed: Value = serde_json::from_str(&response)
+        .map_err(|e| format!("Invalid response JSON from provider: {e}"))?;
+    let content = extract_chat_content(provider, &parsed);
+    if content.trim().is_empty() {
+        let err = parsed["error"]["message"]
+            .as_str()
+            .or_else(|| parsed["error"].as_str())
+            .unwrap_or("The model returned an empty message.");
+        return Err(format!("Provider error: {err}"));
+    }
+    Ok(content)
 }
 
 fn extract_chat_content(provider: AiProvider, parsed: &Value) -> String {
@@ -961,6 +1474,8 @@ pub fn request_proposal_with_cancel(
         Some(&body.to_string()),
         clamp_timeout_s(req.timeout_s),
         &req.api_key,
+        req.allow_remote,
+        req.ca_cert_path.as_deref(),
         cancel,
     )?;
     check_cancel(cancel)?;
@@ -1480,25 +1995,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_remote_https_endpoints() {
-        let e = fetch_models(AiProvider::LmStudio, "https://api.example.com/v1").unwrap_err();
-        assert!(e.contains("http://"));
-    }
-
-    #[test]
-    fn rejects_non_loopback_http_endpoints() {
+    fn loopback_policy_rejects_remote_and_https_endpoints() {
+        for url in ["https://api.example.com/v1", "https://127.0.0.1:1234/v1"] {
+            let e = validate_endpoint(url, false).unwrap_err();
+            assert!(
+                e.contains("loopback-only"),
+                "unexpected error for {url}: {e}"
+            );
+            assert!(validate_endpoint(url, true).is_ok(), "{url}");
+        }
         for url in [
             "http://192.168.1.20:1234/v1",
             "http://example.com/v1",
             "http://10.0.0.2:8080",
+            "http://user@127.0.0.1:1234/v1",
+            "not-a-url",
         ] {
-            let e = fetch_models(AiProvider::LmStudio, url).unwrap_err();
-            assert!(e.contains("loopback"), "unexpected error for {url}: {e}");
+            let e = validate_endpoint(url, false).unwrap_err();
+            assert!(!e.is_empty(), "{url}");
         }
+        assert!(fetch_models(AiProvider::LmStudio, "https://api.example.com/v1").is_err());
         // Loopback forms parse without a network connection.
-        assert!(split_url("http://localhost:1234/v1").is_ok());
-        assert!(split_url("http://127.0.0.1:11434").is_ok());
-        assert!(split_url("http://[::1]:8080/v1").is_ok());
+        assert!(split_url("http://localhost:1234/v1", false).is_ok());
+        assert!(split_url("http://127.0.0.1:11434", false).is_ok());
+        assert!(split_url("http://[::1]:8080/v1", false).is_ok());
+        // Opt-in accepts LAN and HTTPS/cloud endpoints.
+        for url in [
+            "http://192.168.1.20:1234/v1",
+            "http://example.com/v1",
+            "http://10.0.0.2:8080",
+            "https://api.example.com/v1",
+            "https://api.example.com",
+        ] {
+            assert!(validate_endpoint(url, true).is_ok(), "{url}");
+        }
+        let lan = split_url("http://192.168.1.50:1234/v1", true).unwrap();
+        assert_eq!(lan.scheme, UrlScheme::Http);
+        assert_eq!(lan.host, "192.168.1.50");
+        assert_eq!(lan.port, 1234);
+        assert_eq!(lan.path, "/v1");
+        let cloud = split_url("https://api.example.com/v1", true).unwrap();
+        assert_eq!(cloud.scheme, UrlScheme::Https);
+        assert_eq!(cloud.port, 443);
+        assert!(cloud.is_https());
+        let https_port = split_url("https://api.example.com:8443/v1", true).unwrap();
+        assert_eq!(https_port.port, 8443);
     }
 
     #[test]

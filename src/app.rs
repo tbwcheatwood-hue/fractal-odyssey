@@ -41,6 +41,7 @@ pub(crate) enum Modal {
     Settings,
     Tutorial,
     Ai,
+    AiLab,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,13 +64,27 @@ pub(crate) enum CaptureKind {
 pub(crate) enum AiWorkerKind {
     None,
     Models,
+    Test,
     Proposal,
 }
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum AiResult {
-    Models(Result<Vec<String>, String>),
-    Proposal(Result<AiProposal, String>),
+    Models {
+        result: Result<Vec<String>, String>,
+        host: String,
+        elapsed_ms: u64,
+    },
+    Test {
+        result: Result<String, String>,
+        host: String,
+        elapsed_ms: u64,
+    },
+    Proposal {
+        result: Result<AiProposal, String>,
+        host: String,
+        elapsed_ms: u64,
+    },
 }
 
 pub(crate) struct ThumbRequest {
@@ -416,6 +431,14 @@ pub struct FractalOdysseyApp {
     pub(crate) ai_last_note: String,
     /// Optional API key for non-local or authenticated local endpoints (sent as Bearer).
     pub(crate) ai_api_key: String,
+    /// Opt-in to LAN, HTTPS and cloud endpoints. False keeps loopback-only safety.
+    pub(crate) ai_allow_remote: bool,
+    /// Optional PEM CA certificate file trusted for opted-in HTTPS endpoints.
+    pub(crate) ai_ca_cert_path: String,
+    /// Last connection test result shown in the AI screens.
+    pub(crate) ai_test_status: String,
+    /// Recent AI request log entries (host, status, time; never API keys).
+    pub(crate) ai_request_log: Vec<String>,
     /// HTTP timeout in seconds for AI requests.
     pub(crate) ai_timeout_s: u64,
     /// When true, VLM mode attaches a downscaled viewport image to the chat message.
@@ -426,6 +449,11 @@ pub struct FractalOdysseyApp {
     pub(crate) ai_vision_waiting: bool,
     /// Frame counter for the VLM screenshot timeout.
     pub(crate) ai_vision_frames: u32,
+    // ------------------------- AI Fractal Lab -----------------------------
+    pub(crate) ai_lab: crate::ai_fractal::lab::AiLabState,
+    pub(crate) ai_lab_probe_tx: Sender<crate::ai_fractal::ProbeRequest>,
+    pub(crate) ai_lab_probe_rx: Receiver<crate::ai_fractal::ProbeRequest>,
+    pub(crate) ai_lab_progress_rx: Option<Receiver<crate::ai_fractal::GenerationProgress>>,
     pub(crate) ai_tx: Sender<AiResult>,
     pub(crate) ai_rx: Receiver<AiResult>,
     pub(crate) ai_cancel: Option<AiCancel>,
@@ -520,6 +548,7 @@ impl FractalOdysseyApp {
         let ffmpeg_status = Err("Checking FFmpeg availability…".into());
 
         let (ai_tx, ai_rx) = channel::<AiResult>();
+        let (ai_lab_probe_tx, ai_lab_probe_rx) = channel();
         let (thumb_decode_tx, thumb_decode_rx) = spawn_thumb_decoder();
         let worlds_cache = worlds::all_worlds();
         let now = Instant::now();
@@ -609,9 +638,17 @@ impl FractalOdysseyApp {
             thumb_decode_tx,
             thumb_decode_rx,
             worlds_cache,
-            ai_provider: AiProvider::LmStudio,
-            ai_base: AiProvider::LmStudio.default_base().into(),
-            ai_model: AiProvider::LmStudio.default_model().into(),
+            ai_provider: settings.ai_provider,
+            ai_base: if settings.ai_base.trim().is_empty() {
+                settings.ai_provider.default_base().into()
+            } else {
+                settings.ai_base.clone()
+            },
+            ai_model: if settings.ai_model.trim().is_empty() {
+                settings.ai_provider.default_model().into()
+            } else {
+                settings.ai_model.clone()
+            },
             ai_models: Vec::new(),
             ai_models_status: String::new(),
             ai_task: AiTask::Palette,
@@ -623,11 +660,19 @@ impl FractalOdysseyApp {
             ai_undo: None,
             ai_last_note: String::new(),
             ai_api_key: String::new(),
-            ai_timeout_s: crate::ai::DEFAULT_TIMEOUT_S,
+            ai_allow_remote: settings.ai_allow_remote,
+            ai_ca_cert_path: settings.ai_ca_cert_path.clone(),
+            ai_test_status: String::new(),
+            ai_request_log: Vec::new(),
+            ai_timeout_s: settings.ai_timeout_s,
             ai_vlm: false,
             ai_vision_requested: false,
             ai_vision_waiting: false,
             ai_vision_frames: 0,
+            ai_lab: crate::ai_fractal::lab::AiLabState::default(),
+            ai_lab_probe_tx,
+            ai_lab_probe_rx,
+            ai_lab_progress_rx: None,
             ai_tx,
             ai_rx,
             ai_cancel: None,
@@ -837,6 +882,170 @@ impl FractalOdysseyApp {
         scene.lighting.key_azimuth =
             wrap_deg(scene.lighting.key_azimuth - eval.light_azimuth_delta, 0.0);
         scene.palette_offset = 0.0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_headless_for_tests() -> Self {
+        let now = Instant::now();
+        let settings = AppSettings::default();
+        let project = Project::default();
+        let scene = ScenePreset::default();
+        let (ai_tx, ai_rx) = channel::<AiResult>();
+        let (probe_tx, probe_rx) = channel();
+        let (thumb_decode_tx, _thumb_job_rx) = channel::<(String, PathBuf)>();
+        let (_thumb_done_tx, thumb_decode_rx) = channel::<ThumbDecodeResult>();
+        let (_ffmpeg_tx, ffmpeg_rx) = channel();
+        let (save_tx, _save_rx) = channel::<SaveJob>();
+        let (save_done_tx, save_done_rx) = channel::<Result<(), String>>();
+        let _ = save_done_tx;
+        Self {
+            settings: settings.clone(),
+            project,
+            curated: worlds::curated_worlds(),
+            known_adapters: Vec::new(),
+            ffmpeg_status: Err("not checked in tests".into()),
+            data_dir_display: storage::data_dir().display().to_string(),
+            scene: scene.clone(),
+            active_world_id: String::new(),
+            base_iterations: 12,
+            world_start_scene: scene.clone(),
+            world_start_iterations: 12,
+            history: History::from_vec(vec![(scene.clone(), 12)]),
+            history_idx: 0,
+            last_content: scene.clone(),
+            edit_dirty_since: None,
+            project_dirty: false,
+            last_save: now,
+            mode: NavMode::FreeFlight,
+            velocity: Vec3::ZERO,
+            roll_vel: 0.0,
+            orbit: OrbitState::from_pose(&scene.camera, Vec3::ZERO),
+            precision: PrecisionGuard::default(),
+            pointer_locked: false,
+            pointer_lock_confined: true,
+            look_warp_pending: false,
+            fullscreen: false,
+            typing_last_frame: false,
+            modal: Modal::None,
+            right_tab: RightTab::Formula,
+            right_open: true,
+            left_open: false,
+            ui_hidden: false,
+            hint_until: now,
+            tutorial_page: 0,
+            guided_keys: Vec::new(),
+            guided_duration: 26.0,
+            guided_loop: true,
+            guided_time: 0.0,
+            guided_speed: 1.0,
+            guided_playing: false,
+            guided_base: scene.clone(),
+            guided_name: String::new(),
+            timeline: TimelineState::empty(&scene),
+            recording: None,
+            ambient_active: false,
+            ambient_paused: false,
+            ambient_time: 0.0,
+            ambient_base: None,
+            random_locks: RandomLocks::default(),
+            random_seed: String::new(),
+            slot_a: (scene.clone(), 12),
+            slot_b: (scene.clone(), 12),
+            blend_scenes: Vec::new(),
+            blend_left: 0,
+            blend_right: 1,
+            blend_t: 0.5,
+            blend_preview: true,
+            blend_original: None,
+            bookmark_name: String::new(),
+            favorite_name: String::new(),
+            timeline_journey_name: String::new(),
+            two_d_scenes: Vec::new(),
+            capture_kind: CaptureKind::Still,
+            cap_width: 1280,
+            cap_height: 720,
+            cap_samples: 16,
+            cap_ss: 1,
+            cap_fps: 30,
+            cap_duration: 8.0,
+            cap_path: String::new(),
+            cap_path_edited: false,
+            active_export: None,
+            last_export_note: String::new(),
+            cap_tile_size: crate::pipeline_contract::DEFAULT_EXPORT_TILE,
+            cap_motion_blur: 1,
+            gallery_filter_custom: false,
+            gallery_tex: HashMap::new(),
+            gallery_failed: HashSet::new(),
+            gallery_errors: HashMap::new(),
+            thumb_requested: HashSet::new(),
+            thumb_worker: None,
+            thumb_decode_tx,
+            thumb_decode_rx,
+            worlds_cache: Vec::new(),
+            ai_provider: settings.ai_provider,
+            ai_base: settings.ai_base.clone(),
+            ai_model: settings.ai_model.clone(),
+            ai_models: Vec::new(),
+            ai_models_status: String::new(),
+            ai_task: AiTask::Palette,
+            ai_busy: false,
+            ai_pending: AiWorkerKind::None,
+            ai_status: String::new(),
+            ai_error: None,
+            ai_proposal: None,
+            ai_undo: None,
+            ai_last_note: String::new(),
+            ai_api_key: String::new(),
+            ai_allow_remote: settings.ai_allow_remote,
+            ai_ca_cert_path: settings.ai_ca_cert_path.clone(),
+            ai_test_status: String::new(),
+            ai_request_log: Vec::new(),
+            ai_timeout_s: settings.ai_timeout_s,
+            ai_vlm: false,
+            ai_vision_requested: false,
+            ai_vision_waiting: false,
+            ai_vision_frames: 0,
+            ai_lab: crate::ai_fractal::lab::AiLabState::default(),
+            ai_lab_probe_tx: probe_tx,
+            ai_lab_probe_rx: probe_rx,
+            ai_lab_progress_rx: None,
+            ai_tx,
+            ai_rx,
+            ai_cancel: None,
+            ai_models_cancel: None,
+            ffmpeg_rx,
+            save_worker: SaveWorker {
+                tx: save_tx,
+                rx: save_done_rx,
+            },
+            anim_time: 0.0,
+            last_frame: now,
+            fps_smooth: 60.0,
+            frame_ms_smooth: 16.7,
+            moving_now: true,
+            adapt_scale: 1.0,
+            adapt_checked: now,
+            last_live: None,
+            viewport_rect: egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            ),
+            viewport_px: [1280, 720],
+            gpu_primary_line: "headless test".into(),
+            gpu_primary_info: String::new(),
+            live_samples_now: 0,
+            live_samples_target: 1,
+            live_dispatch_ms: 0.0,
+            gpu_device_lost: false,
+            last_high_contrast: false,
+            last_reduced_motion: false,
+            toast_msg: None,
+            last_blocked_toast: now,
+            last_autosave_error: None,
+            preset_morph: None,
+            custom_formula: None,
+        }
     }
 
     pub(crate) fn init_capture_path_default(&mut self) {

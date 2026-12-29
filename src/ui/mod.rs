@@ -550,6 +550,13 @@ impl FractalOdysseyApp {
                     {
                         pending_modal = Some(Modal::Capture);
                     }
+                    if ui
+                        .button("AI Lab")
+                        .on_hover_text("AI Fractal Lab: invent new genome or custom-WGSL fractals.")
+                        .clicked()
+                    {
+                        pending_modal = Some(Modal::AiLab);
+                    }
                     ui.menu_button("More ▾", |ui| {
                         ui.set_min_width(220.0);
                         if ui.button("2D Fractal Gallery").clicked() {
@@ -560,6 +567,9 @@ impl FractalOdysseyApp {
                         }
                         if ui.button("Blend Presets").clicked() {
                             pending_modal = Some(Modal::Blend);
+                        }
+                        if ui.button("AI Lab").clicked() {
+                            pending_modal = Some(Modal::AiLab);
                         }
                         if ui.button("AI Director").clicked() {
                             pending_modal = Some(Modal::Ai);
@@ -670,6 +680,9 @@ impl FractalOdysseyApp {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(if w.custom { "★" } else { "◆" }).color(if w.custom { C_GOLD } else { C_VIOLET }).size(12.0));
                                     ui.label(RichText::new(&w.name).strong().size(13.5).color(C_TEXT));
+                                    if w.scene.ai_fractal.is_some() {
+                                        ui.label(RichText::new("AI").strong().size(10.5).color(C_BG).background_color(C_CYAN));
+                                    }
                                 });
                                 ui.label(RichText::new(w.scene.formula.name()).size(11.0).color(C_DIM));
                             })

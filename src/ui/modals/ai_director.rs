@@ -1,7 +1,8 @@
 //! AI Director modal.
 
-use crate::ai::{AiProvider, AiTask};
+use crate::ai::AiTask;
 use crate::app::*;
+use crate::ui::modals::ai_shared::{ai_connection_ui, AiConnectionAction, AiConnectionEdit};
 use crate::ui::*;
 use eframe::egui;
 use egui::{Align2, Color32, Id, RichText};
@@ -9,13 +10,12 @@ use egui::{Align2, Color32, Id, RichText};
 impl FractalOdysseyApp {
     pub(crate) fn ai_modal_ui(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        let mut fetch_models = false;
         let mut run_task = false;
         let mut apply = false;
         let mut discard = false;
         let mut undo = false;
-        let mut new_provider: Option<AiProvider> = None;
         let mut cancel_request = false;
+        let mut conn_action = AiConnectionAction::default();
         egui::Window::new(RichText::new("AI Director · optional local models").family(display_font()).color(C_GOLD))
             .id(Id::new("ai_window"))
             .open(&mut open)
@@ -28,72 +28,34 @@ impl FractalOdysseyApp {
                 egui::ScrollArea::vertical().id_salt("ai_scroll").auto_shrink([false, false]).show(ui, |ui| {
                     ui.label("The AI Director is an optional creative assistant. It never generates geometry or renders anything: this app's deterministic engine always evaluates the fractal. The assistant only proposes bounded parameters, a palette, a lighting mood, a name, a camera journey, or an explanation. Every proposal is validated against the scene schema and shown here before you apply it.");
                     ui.add_space(3.0);
-                    dim(ui, "The app works fully offline without a model. It contacts only the local HTTP endpoint below (LM Studio or llama.cpp at :1234/v1, Ollama at :11434 by default). HTTPS endpoints are rejected; this client intentionally has no remote or cloud mode. An API key is optional and never required for local endpoints.");
+                    dim(ui, "The app works fully offline without a model. By default it contacts only the local loopback HTTP endpoint below (LM Studio or llama.cpp at :1234/v1, Ollama at :11434). Turn on 'Allow remote endpoints' to use a LAN, HTTPS or cloud endpoint; prompts, images and API keys then leave this machine for that server. An API key is optional and never required for local endpoints.");
 
-                    section(ui, "LOCAL PROVIDER");
+                    {
+                        let mut edit = AiConnectionEdit {
+                            provider: &mut self.ai_provider,
+                            base: &mut self.ai_base,
+                            model: &mut self.ai_model,
+                            api_key: &mut self.ai_api_key,
+                            allow_remote: &mut self.ai_allow_remote,
+                            ca_cert_path: &mut self.ai_ca_cert_path,
+                            timeout_s: &mut self.ai_timeout_s,
+                        };
+                        conn_action = ai_connection_ui(
+                            ui,
+                            &mut edit,
+                            &self.ai_models,
+                            &self.ai_models_status,
+                            &self.ai_test_status,
+                            &self.ai_request_log,
+                            self.ai_pending,
+                            self.ai_busy,
+                            "ai_director",
+                        );
+                    }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Provider").size(12.5).color(C_DIM));
-                        ui.add_enabled_ui(!self.ai_busy, |ui| {
-                            for p in AiProvider::ALL {
-                                if ui.selectable_label(self.ai_provider == p, p.name()).clicked() && p != self.ai_provider {
-                                    new_provider = Some(p);
-                                }
-                            }
-                        });
-                        if self.ai_pending != AiWorkerKind::Models && !self.ai_busy {
-                            if ui.button("Refresh models").clicked() {
-                                fetch_models = true;
-                            }
-                        } else if self.ai_pending == AiWorkerKind::Models {
-                            ui.spinner();
-                            if ui.button("Cancel").clicked() {
-                                cancel_request = true;
-                            }
-                        }
+                        ui.add_enabled(!self.ai_busy && !matches!(self.ai_task, AiTask::Explain | AiTask::Journey), egui::Checkbox::new(&mut self.ai_vlm, "Attach a viewport image (VLM)"));
+                        dim(ui, "Optional: critiques lighting, framing or geometry from a downscaled PNG of the current view.");
                     });
-                    egui::Grid::new("ai_cfg").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                        ui.label(RichText::new("Endpoint base URL").size(12.5).color(C_DIM));
-                        ui.add_enabled(!self.ai_busy, egui::TextEdit::singleline(&mut self.ai_base).desired_width(460.0).hint_text("http://127.0.0.1:1234/v1"));
-                        ui.end_row();
-                        ui.label(RichText::new("Model").size(12.5).color(C_DIM));
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(!self.ai_busy, egui::TextEdit::singleline(&mut self.ai_model).desired_width(250.0));
-                            if !self.ai_models.is_empty() {
-                                egui::ComboBox::from_id_salt("ai_model_combo").width(200.0).selected_text(truncate_text(&self.ai_model, 28)).show_ui(ui, |ui| {
-                                    for m in &self.ai_models {
-                                        if ui.selectable_label(self.ai_model == *m, m).clicked() {
-                                            self.ai_model = m.clone();
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("API key (optional)").size(12.5).color(C_DIM));
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(!self.ai_busy, egui::TextEdit::singleline(&mut self.ai_api_key).password(true).desired_width(300.0).hint_text("not needed for local endpoints"));
-                            dim(ui, "Sent as Bearer only to the endpoint above.");
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("Timeout (s)").size(12.5).color(C_DIM));
-                        ui.add_enabled(!self.ai_busy, egui::DragValue::new(&mut self.ai_timeout_s).range(5..=crate::ai::MAX_TIMEOUT_S).speed(1.0));
-                        ui.end_row();
-                        ui.label(RichText::new("Vision feedback").size(12.5).color(C_DIM));
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(!self.ai_busy && !matches!(self.ai_task, AiTask::Explain | AiTask::Journey), egui::Checkbox::new(&mut self.ai_vlm, "Attach a viewport image (VLM)"));
-                            dim(ui, "Optional: critiques lighting, framing or geometry from a downscaled PNG of the current view.");
-                        });
-                        ui.end_row();
-                    });
-                    if !self.ai_models_status.is_empty() {
-                        let is_err = self.ai_models_status.starts_with("Could not") || self.ai_models_status.contains("not supported") || self.ai_models_status.contains("error") || self.ai_models_status.contains("Failed") || self.ai_models_status.contains("returned no models");
-                        ui.label(RichText::new(truncate_text(&self.ai_models_status, 160)).size(11.5).color(if is_err { C_WARN } else { C_DIM }));
-                    }
-                    if self.ai_provider == AiProvider::LmStudio {
-                        dim(ui, "LM Studio: start the local server (Developer tab → Start Server), load a chat model, then Refresh models. Default endpoint http://127.0.0.1:1234/v1 uses /chat/completions and /models.");
-                    } else {
-                        dim(ui, "Ollama: run `ollama serve` and pull a model such as `ollama pull llama3.2`. Default endpoint http://127.0.0.1:11434 uses /api/chat and /api/tags with JSON mode.");
-                    }
 
                     section(ui, "WHAT SHOULD THE DIRECTOR DO?");
                     ui.horizontal(|ui| {
@@ -208,11 +170,22 @@ impl FractalOdysseyApp {
                     dim(ui, "Validation enforces all documented formula ranges before a proposal is shown; palette needs exactly six colors; non-finite values are rejected; journeys need at least two keyframes, start at t=0 and are clamped to safe travel distances. AI changes never touch project files until the next autosave and can be undone with Ctrl+Z.");
                 });
             });
-        if let Some(p) = new_provider {
+        if let Some(p) = conn_action.new_provider {
             self.ai_set_provider(p);
         }
-        if fetch_models {
+        if conn_action.test_connection {
+            self.ai_test_connection();
+        }
+        if conn_action.remote_changed {
+            self.ai_endpoint_policy_changed();
+        } else if conn_action.refresh_models {
             self.ai_fetch_models();
+        }
+        if conn_action.config_changed {
+            self.project_dirty = true;
+        }
+        if conn_action.clear_log {
+            self.ai_request_log.clear();
         }
         if run_task {
             self.ai_run_task();

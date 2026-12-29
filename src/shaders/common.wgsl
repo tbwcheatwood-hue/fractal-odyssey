@@ -42,6 +42,13 @@ struct U {
     render1: vec4<f32>,       // fog steps, reflection steps, epsilon, step factor
     render2: vec4<u32>,       // iterations, max steps, flags, formula id
     misc: vec4<f32>,
+    // AI Fractal Lab tail. Built-in formulas ignore these fields.
+    ai_p0: vec4<f32>,         // dynamic slider slots 0..3
+    ai_p1: vec4<f32>,         // dynamic slider slots 4..7
+    ai_meta: vec4<f32>,       // time, max_iter, step_fudge, orbit_trap_mode
+    ai_base: vec4<f32>,       // primitive id, primitive params xyz
+    ai_base2: vec4<f32>,      // primitive param w, bailout, unused, unused
+    ai_steps: array<vec4<f32>, 36>, // 12 fold steps x {header, params, vec_arg}
 };
 
 struct PostU {

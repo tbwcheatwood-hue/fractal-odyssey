@@ -1,6 +1,7 @@
 //! GPU data contracts, uniform packing, live rendering callback resources,
 //! and the offline tiled renderer used by still and video exports.
 
+use crate::ai_fractal::{AiCameraHint, AiFractalMode, ProbeReport, ProbeVerdict};
 use crate::model::{CameraPose, FormulaId, QualityPreset, ScenePreset};
 use crate::navigation::camera_basis;
 use crate::pipeline_contract::{PipelineEntry, PipelineKey, HDR_FORMAT};
@@ -217,6 +218,12 @@ pub struct GpuUniforms {
     pub render1: [f32; 4],
     pub render2: [u32; 4],
     pub misc: [f32; 4],
+    pub ai_p0: [f32; 4],
+    pub ai_p1: [f32; 4],
+    pub ai_meta: [f32; 4],
+    pub ai_base: [f32; 4],
+    pub ai_base2: [f32; 4],
+    pub ai_steps: [[f32; 4]; 36],
 }
 
 #[repr(C)]
@@ -303,6 +310,30 @@ impl GpuUniforms {
         } else {
             l.bloom_strength
         };
+        let mut ai_p0 = [0.0f32; 4];
+        let mut ai_p1 = [0.0f32; 4];
+        let mut ai_meta = [0.0f32; 4];
+        let mut ai_base = [0.0f32; 4];
+        let mut ai_base2 = [0.0f32; 4];
+        let mut ai_steps = [[0.0f32; 4]; 36];
+        if let Some(spec) = &scene.ai_fractal {
+            let (p0, p1) = spec.slider_pairs();
+            ai_p0 = p0;
+            ai_p1 = p1;
+            ai_meta = [
+                time,
+                spec.mode.max_iter() as f32,
+                spec.mode.step_fudge(),
+                0.0,
+            ];
+            if let AiFractalMode::Genome(g) = &spec.mode {
+                ai_steps = crate::ai_fractal::genome::pack_fold_steps(g);
+                let (base, base2) = crate::ai_fractal::genome::pack_genome_base(g);
+                ai_base = base;
+                ai_base2 = base2;
+                ai_meta[3] = g.orbit_trap_mode as f32;
+            }
+        }
         Self {
             resolution: [render_size[0] as f32, render_size[1] as f32, 0.0, 0.0],
             tile_offset: [tile_offset[0] as f32, tile_offset[1] as f32, 0.0, 0.0],
@@ -391,6 +422,12 @@ impl GpuUniforms {
             ],
             // 2D complex-plane centre low parts; 3D ignores `misc`.
             misc: [lo_x, lo_y, 0.0, 0.0],
+            ai_p0,
+            ai_p1,
+            ai_meta,
+            ai_base,
+            ai_base2,
+            ai_steps,
         }
     }
 }
@@ -692,6 +729,32 @@ impl LiveRenderer {
         }
     }
 
+    /// Install an AI-composed shader after full-module naga validation. The
+    /// generic custom-formula loop-cost gate rejects host loops, so the AI
+    /// path validates and compiles the full assembled module instead. The
+    /// active pipeline is only replaced by `prepare_frame` after this succeeds.
+    pub fn set_ai_formula(
+        &mut self,
+        source: Option<String>,
+    ) -> Result<(), Vec<crate::shaders::WgslDiagnostic>> {
+        match source {
+            Some(src) => match crate::shaders::validate_wgsl(&src) {
+                Ok(()) => {
+                    self.custom_formula = Some((crate::shaders::hash_source(&src), src));
+                    Ok(())
+                }
+                Err(diags) => {
+                    self.custom_formula = None;
+                    Err(diags)
+                }
+            },
+            None => {
+                self.custom_formula = None;
+                Ok(())
+            }
+        }
+    }
+
     /// Take the latest device-lost reason, if the callback has fired.
     pub fn take_device_lost(&mut self) -> Option<String> {
         self.device_lost_message
@@ -958,6 +1021,217 @@ impl LiveRenderer {
         pass.draw(0..3, 0..1);
     }
 
+    /// Compile an AI custom shader inside a wgpu validation error scope, run
+    /// the 128x128 offscreen probe, try camera backoff if needed, and cache the
+    /// candidate pipeline only when the probe passes. The currently active
+    /// pipeline and formula are never replaced by a failed candidate.
+    pub fn probe_ai_source(
+        &mut self,
+        source: &str,
+        scene: &ScenePreset,
+    ) -> Result<ProbeReport, String> {
+        if self.device_lost.load(Ordering::SeqCst) {
+            return Err("Graphics device is unavailable after a device loss.".into());
+        }
+        if let Err(diags) = crate::shaders::validate_wgsl(source) {
+            let reason = diags
+                .first()
+                .map(|d| format!("line {}, column {}: {}", d.line, d.column, d.message))
+                .unwrap_or_else(|| "WGSL validation failed.".into());
+            return Err(format!("WGSL validation failed: {reason}"));
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fo-ai-probe-shader"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("fo-ai-probe-pipeline"),
+                layout: Some(&self.compute_pl),
+                module: &shader,
+                entry_point: Some("cs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: self.pipeline_cache.as_ref(),
+            });
+        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+            return Err(format!("GPU pipeline validation failed: {err}"));
+        }
+
+        let samples = self.run_probe_pass(&pipeline, scene)?;
+        let mut report = crate::ai_fractal::probe::evaluate_probe(&samples);
+        if report.verdict == ProbeVerdict::CameraInside {
+            let (pos, _, _, fwd, _) = camera_basis(&scene.camera);
+            let hint = scene
+                .ai_fractal
+                .as_ref()
+                .map(|s| s.camera.clone())
+                .unwrap_or_else(|| AiCameraHint {
+                    pos: pos.to_array(),
+                    target: (pos + fwd * 2.0).to_array(),
+                    fov_deg: scene.camera.fov_deg,
+                });
+            for candidate in crate::ai_fractal::probe::camera_backoff_candidates(&hint) {
+                let mut test_scene = scene.clone();
+                test_scene.camera = crate::navigation::look_at_pose(
+                    glam::Vec3::from_array(candidate),
+                    glam::Vec3::from_array(hint.target),
+                    hint.fov_deg,
+                    0.0,
+                );
+                test_scene.camera.sanitize();
+                let test_samples = self.run_probe_pass(&pipeline, &test_scene)?;
+                let mut test_report = crate::ai_fractal::probe::evaluate_probe(&test_samples);
+                if test_report.verdict == ProbeVerdict::Pass {
+                    test_report.suggested_camera_pos = Some(candidate);
+                    report = test_report;
+                    break;
+                }
+            }
+        }
+        if report.verdict == ProbeVerdict::Pass {
+            self.cache_probe_pipeline(source, pipeline);
+        }
+        Ok(report)
+    }
+
+    fn cache_probe_pipeline(&mut self, source: &str, pipeline: wgpu::ComputePipeline) {
+        let key = PipelineKey::custom(
+            crate::shaders::hash_source(source),
+            QualityPreset::Balanced,
+            1,
+        );
+        self.pipelines
+            .retain(|existing, _| existing.entry != PipelineEntry::Custom || *existing == key);
+        self.pipelines.insert(key, pipeline);
+    }
+
+    fn run_probe_pass(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        scene: &ScenePreset,
+    ) -> Result<Vec<crate::ai_fractal::probe::ProbeSample>, String> {
+        const SIZE: u32 = 128;
+        const ROW_BYTES: u32 = SIZE * 8; // Rgba16Float = 8 bytes per pixel.
+        let effective = EffectiveRender::from_scene(scene, false, false);
+        let uniforms = GpuUniforms::build(
+            scene,
+            &effective,
+            &scene.camera,
+            [SIZE, SIZE],
+            [0, 0],
+            [SIZE, SIZE],
+            0,
+            1,
+            0.0,
+        );
+        self.queue
+            .write_buffer(&self.compute_uniform, 0, bytemuck::bytes_of(&uniforms));
+
+        let make_tex = |label: &str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let prev = make_tex("fo-ai-probe-prev");
+        let curr = make_tex("fo-ai-probe-curr");
+        let prev_view = prev.create_view(&wgpu::TextureViewDescriptor::default());
+        let curr_view = curr.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fo-ai-probe-bg"),
+            layout: &self.compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.compute_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&prev_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&curr_view),
+                },
+            ],
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fo-ai-probe-readback"),
+            size: (ROW_BYTES as u64) * (SIZE as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fo-ai-probe-encoder"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fo-ai-probe-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(SIZE.div_ceil(8), SIZE.div_ceil(8), 1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &curr,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ROW_BYTES),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(enc.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("Probe GPU readback failed: {e}")),
+            Err(e) => return Err(format!("Probe GPU readback channel closed: {e}")),
+        }
+        let data = slice.get_mapped_range();
+        let samples = decode_probe_samples(&data, SIZE, ROW_BYTES);
+        drop(data);
+        readback.unmap();
+        Ok(samples)
+    }
+
     /// Disk cache persistence is disabled; callers get no bytes to write.
     pub fn cache_data(&self) -> Option<Vec<u8>> {
         None
@@ -994,6 +1268,67 @@ impl egui_wgpu::CallbackTrait for FractalCallback {
             renderer.paint(render_pass);
         }
     }
+}
+
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = if (bits & 0x8000) != 0 {
+        -1.0f32
+    } else {
+        1.0f32
+    };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as f32;
+    if exp == 0 {
+        if frac == 0.0 {
+            sign * 0.0
+        } else {
+            sign * frac * 2.0f32.powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0.0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        sign * (1.0 + frac / 1024.0) * 2.0f32.powi(exp - 15)
+    }
+}
+
+fn decode_probe_samples(
+    data: &[u8],
+    size: u32,
+    row_bytes: u32,
+) -> Vec<crate::ai_fractal::probe::ProbeSample> {
+    let mut samples = Vec::with_capacity((size * size) as usize);
+    let row_bytes = row_bytes as usize;
+    for y in 0..size as usize {
+        let row = y * row_bytes;
+        for x in 0..size as usize {
+            let off = row + x * 8;
+            if off + 8 > data.len() {
+                break;
+            }
+            let r = half_to_f32(u16::from_le_bytes([data[off], data[off + 1]]));
+            let g = half_to_f32(u16::from_le_bytes([data[off + 2], data[off + 3]]));
+            let b = half_to_f32(u16::from_le_bytes([data[off + 4], data[off + 5]]));
+            let a = half_to_f32(u16::from_le_bytes([data[off + 6], data[off + 7]]));
+            let finite = r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite();
+            let luma = if finite {
+                0.2126 * r + 0.7152 * g + 0.0722 * b
+            } else {
+                f32::NAN
+            };
+            samples.push(crate::ai_fractal::probe::ProbeSample {
+                hit: finite && a > 0.0 && a < 40.0,
+                ray_dist: if finite { a } else { 0.0 },
+                step_count: 0.0,
+                luma,
+                nan: !finite,
+            });
+        }
+    }
+    samples
 }
 
 #[cfg(test)]
@@ -1123,5 +1458,94 @@ mod tests {
             a,
             PipelineKey::builtin_3d(FormulaId::Mandelbulb, QualityPreset::Balanced, 1)
         );
+    }
+    #[test]
+    fn ai_uniform_tail_packs_sliders_and_limits() {
+        use crate::ai_fractal::{AiFractalMode, AiFractalSpec, DynamicSliderSpec, WgslDeSpec};
+        let mut scene = ScenePreset::default();
+        let spec = AiFractalSpec {
+            mode: AiFractalMode::CustomWgsl(WgslDeSpec {
+                max_iter: 17,
+                step_fudge: 0.72,
+                sliders: vec![
+                    DynamicSliderSpec {
+                        slot: 0,
+                        name: "Warp".into(),
+                        min: -2.0,
+                        max: 2.0,
+                        default: 0.5,
+                        value: 1.25,
+                    },
+                    DynamicSliderSpec {
+                        slot: 5,
+                        name: "Glow".into(),
+                        min: 0.0,
+                        max: 4.0,
+                        default: 1.0,
+                        value: 2.5,
+                    },
+                ],
+                ..WgslDeSpec::default()
+            }),
+            ..AiFractalSpec::default()
+        };
+        scene.ai_fractal = Some(spec);
+        let eff = EffectiveRender::from_scene(&scene, false, false);
+        let pose = CameraPose::default();
+        let u = GpuUniforms::build(
+            &scene,
+            &eff,
+            &pose,
+            [128, 128],
+            [0, 0],
+            [128, 128],
+            0,
+            1,
+            1.5,
+        );
+        assert!((u.ai_p0[0] - 1.25).abs() < 1.0e-6);
+        assert!((u.ai_p1[1] - 2.5).abs() < 1.0e-6);
+        assert!((u.ai_meta[0] - 1.5).abs() < 1.0e-6);
+        assert!((u.ai_meta[1] - 17.0).abs() < 1.0e-6);
+        assert!((u.ai_meta[2] - 0.72).abs() < 1.0e-6);
+        assert!(u.ai_steps.iter().flatten().all(|v| *v == 0.0));
+        let plain = GpuUniforms::build(
+            &ScenePreset::default(),
+            &eff,
+            &pose,
+            [128, 128],
+            [0, 0],
+            [128, 128],
+            0,
+            1,
+            0.0,
+        );
+        assert_eq!(plain.ai_meta, [0.0; 4]);
+    }
+
+    #[test]
+    fn half_float_probe_decode_handles_nan_and_values() {
+        assert_eq!(half_to_f32(0x0000), 0.0);
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0xbc00), -1.0);
+        assert!(half_to_f32(0x7c00).is_infinite());
+        assert!(half_to_f32(0x7e00).is_nan());
+        // First row: pixel 0 is a normal hit, pixel 1 is NaN.
+        let mut row = vec![0u8; 128 * 128 * 8];
+        let mut put = |px: usize, r: u16, g: u16, b: u16, a: u16| {
+            let off = px * 8;
+            for (j, v) in [r, g, b, a].iter().enumerate() {
+                row[off + j * 2..off + j * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        put(0, 0x3c00, 0x3800, 0x3400, 0x4000); // 1.0, 0.5, 0.25, depth 2.0
+        put(1, 0x7e00, 0x3c00, 0x3c00, 0x3c00);
+        let samples = decode_probe_samples(&row, 128, 128 * 8);
+        assert_eq!(samples.len(), 128 * 128);
+        assert!(samples[0].hit);
+        assert!(!samples[0].nan);
+        assert!((samples[0].ray_dist - 2.0).abs() < 1.0e-6);
+        assert!(samples[1].nan);
+        assert!(!samples[1].hit);
     }
 }

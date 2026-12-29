@@ -25,6 +25,12 @@ impl FractalOdysseyApp {
         self.settings.capture_supersample = self.cap_ss;
         self.settings.capture_fps = self.cap_fps;
         self.settings.capture_duration = self.cap_duration;
+        self.settings.ai_provider = self.ai_provider;
+        self.settings.ai_base = self.ai_base.trim().to_string();
+        self.settings.ai_model = self.ai_model.trim().to_string();
+        self.settings.ai_allow_remote = self.ai_allow_remote;
+        self.settings.ai_ca_cert_path = self.ai_ca_cert_path.trim().to_string();
+        self.settings.ai_timeout_s = self.ai_timeout_s;
         self.settings.validate();
         self.project.settings = self.settings.clone();
         self.project.last_world_id = self.active_world_id.clone();
@@ -82,15 +88,37 @@ impl FractalOdysseyApp {
                 return;
             };
             device_lost_reason = lr.take_device_lost();
-            // Mirror the validated custom formula into the live renderer. The
-            // pipeline key includes its source hash, so a change resets accumulation.
-            let desired = self
-                .custom_formula
-                .as_ref()
-                .map(|cf| (crate::shaders::hash_source(&cf.source), cf.source.clone()));
-            let desired_hash = desired.as_ref().map(|(h, _)| *h);
+            // Mirror the active AI shader or validated custom formula into the
+            // live renderer. The pipeline key includes its source hash, so a
+            // change resets accumulation.
+            let ai_active = self.scene.ai_fractal.is_some();
+            let mut ai_source_error = None;
+            let desired: Option<(u64, String, bool)> = if let Some(spec) = &self.scene.ai_fractal {
+                match crate::ai_fractal::wgsl_template::source_for_spec(spec) {
+                    Ok(src) => Some((crate::shaders::hash_source(&src), src, true)),
+                    Err(e) => {
+                        ai_source_error = Some(e);
+                        None
+                    }
+                }
+            } else {
+                self.custom_formula.as_ref().map(|cf| {
+                    (
+                        crate::shaders::hash_source(&cf.source),
+                        cf.source.clone(),
+                        false,
+                    )
+                })
+            };
+            let desired_hash = desired.as_ref().map(|(h, _, _)| *h);
             if lr.custom_formula_hash() != desired_hash {
-                if let Err(diags) = lr.set_custom_formula(desired.map(|(_, src)| src)) {
+                let res = match desired {
+                    Some((_, src, true)) => lr.set_ai_formula(Some(src)),
+                    Some((_, src, false)) => lr.set_custom_formula(Some(src)),
+                    None if ai_active => lr.set_ai_formula(None),
+                    None => lr.set_custom_formula(None),
+                };
+                if let Err(diags) = res {
                     rejected_formula = Some(
                         diags
                             .first()
@@ -99,14 +127,39 @@ impl FractalOdysseyApp {
                                 "Custom WGSL failed the loop-cost check.".to_string()
                             }),
                     );
+                } else if ai_source_error.is_none() {
+                    rejected_formula = None;
                 }
+            }
+            if let Some(e) = ai_source_error {
+                rejected_formula = Some(e);
+            }
+            // Protected GPU compile + 128x128 probe requests from the AI Lab
+            // background worker run here on the render thread.
+            while let Ok(req) = self.ai_lab_probe_rx.try_recv() {
+                let spec = req.spec.clone();
+                let result = match crate::ai_fractal::wgsl_template::source_for_spec(&spec) {
+                    Ok(source) => {
+                        let mut probe_scene = self.scene.clone();
+                        spec.apply_to_scene(&mut probe_scene);
+                        probe_scene.validate();
+                        lr.probe_ai_source(&source, &probe_scene)
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Ok(report) = &result {
+                    self.ai_lab.last_report = Some(report.clone());
+                }
+                let _ = req.reply.send(result);
             }
             self.live_samples_now = lr.sample_index;
             self.live_samples_target = lr.sample_count;
             self.live_dispatch_ms = lr.last_dispatch_ms;
         }
         if let Some(reason) = rejected_formula {
-            if self.custom_formula.take().is_some() {
+            let cleared_custom = self.custom_formula.take().is_some();
+            let cleared_ai = self.scene.ai_fractal.take().is_some();
+            if cleared_custom || cleared_ai {
                 self.project_dirty = true;
             }
             self.toast(format!(
@@ -243,13 +296,38 @@ impl FractalOdysseyApp {
         self.ai_models.clear();
         self.ai_models_status.clear();
         self.ai_status.clear();
+        self.ai_test_status.clear();
         self.ai_error = None;
         self.ai_proposal = None;
+        self.project_dirty = true;
         self.ai_fetch_models();
     }
 
+    /// Called when the remote endpoint option changes. Validate the endpoint
+    /// and custom CA first; only start a model refresh when they are valid.
+    pub(crate) fn ai_endpoint_policy_changed(&mut self) {
+        self.project_dirty = true;
+        self.ai_test_status.clear();
+        if let Err(err) = self.ai_validate_endpoint_for_refresh() {
+            self.ai_models.clear();
+            self.ai_models_status = err;
+            return;
+        }
+        self.ai_fetch_models();
+    }
+
+    fn ai_validate_endpoint_for_refresh(&self) -> Result<(), String> {
+        let ca = Some(self.ai_ca_cert_path.as_str()).filter(|p| !p.trim().is_empty());
+        ai::validate_endpoint_with_ca(&self.ai_base, self.ai_allow_remote, ca)
+    }
+
     pub(crate) fn ai_fetch_models(&mut self) {
-        if self.ai_pending == AiWorkerKind::Models {
+        if self.ai_pending == AiWorkerKind::Models || self.ai_pending == AiWorkerKind::Test {
+            return;
+        }
+        if let Err(err) = self.ai_validate_endpoint_for_refresh() {
+            self.ai_models.clear();
+            self.ai_models_status = err;
             return;
         }
         self.ai_pending = AiWorkerKind::Models;
@@ -261,15 +339,79 @@ impl FractalOdysseyApp {
         let tx = self.ai_tx.clone();
         let provider = self.ai_provider;
         let base = self.ai_base.clone();
+        let host = ai::endpoint_host_label(&base);
         let key = self.ai_api_key.clone();
         let timeout = ai::clamp_timeout_s(self.ai_timeout_s).min(30);
+        let allow_remote = self.ai_allow_remote;
+        let ca_cert_path = Some(self.ai_ca_cert_path.clone()).filter(|p| !p.trim().is_empty());
         let cancel = crate::ai::AiCancel::new();
         self.ai_models_cancel = Some(cancel.clone());
         std::thread::spawn(move || {
-            let result =
-                ai::fetch_models_with_config_cancel(provider, &base, &key, timeout, Some(&cancel));
-            let _ = tx.send(AiResult::Models(result));
+            let started = Instant::now();
+            let result = ai::fetch_models_with_config_cancel_full(
+                provider,
+                &base,
+                &key,
+                timeout,
+                allow_remote,
+                ca_cert_path.as_deref(),
+                Some(&cancel),
+            );
+            let _ = tx.send(AiResult::Models {
+                result,
+                host,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
         });
+    }
+
+    /// Start a connection test on a worker thread. The result reports DNS, TCP,
+    /// TLS and authentication problems in plain words.
+    pub(crate) fn ai_test_connection(&mut self) {
+        if self.ai_busy
+            || self.ai_pending == AiWorkerKind::Test
+            || self.ai_pending == AiWorkerKind::Models
+        {
+            return;
+        }
+        self.ai_pending = AiWorkerKind::Test;
+        self.ai_test_status = format!("Testing {} at {}...", self.ai_provider.name(), self.ai_base);
+        let tx = self.ai_tx.clone();
+        let provider = self.ai_provider;
+        let base = self.ai_base.clone();
+        let host = ai::endpoint_host_label(&base);
+        let key = self.ai_api_key.clone();
+        let timeout = ai::clamp_timeout_s(self.ai_timeout_s).min(30);
+        let allow_remote = self.ai_allow_remote;
+        let ca_cert_path = Some(self.ai_ca_cert_path.clone()).filter(|p| !p.trim().is_empty());
+        let cancel = crate::ai::AiCancel::new();
+        self.ai_models_cancel = Some(cancel.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = ai::test_connection(
+                provider,
+                &base,
+                &key,
+                timeout,
+                allow_remote,
+                ca_cert_path.as_deref(),
+                Some(&cancel),
+            );
+            let _ = tx.send(AiResult::Test {
+                result,
+                host,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        });
+    }
+
+    pub(crate) fn ai_record_log(&mut self, host: &str, ok: bool, elapsed_ms: u64, detail: &str) {
+        let detail = ai::redact_secret(detail, &self.ai_api_key);
+        let entry = ai::format_request_log(host, ok, elapsed_ms, &detail);
+        self.ai_request_log.push(entry);
+        if self.ai_request_log.len() > 20 {
+            self.ai_request_log.remove(0);
+        }
     }
 
     /// Send the current request to the AI worker thread. `vision_png` is the
@@ -291,6 +433,7 @@ impl FractalOdysseyApp {
             }
         );
         let tx = self.ai_tx.clone();
+        let host = ai::endpoint_host_label(&self.ai_base);
         let req = AiRequest {
             provider: self.ai_provider,
             base_url: self.ai_base.clone(),
@@ -300,12 +443,19 @@ impl FractalOdysseyApp {
             api_key: self.ai_api_key.clone(),
             timeout_s: ai::clamp_timeout_s(self.ai_timeout_s),
             vision_png,
+            allow_remote: self.ai_allow_remote,
+            ca_cert_path: Some(self.ai_ca_cert_path.clone()).filter(|p| !p.trim().is_empty()),
         };
         let cancel = crate::ai::AiCancel::new();
         self.ai_cancel = Some(cancel.clone());
         std::thread::spawn(move || {
+            let started = Instant::now();
             let result = ai::request_proposal_with_cancel(&req, Some(&cancel));
-            let _ = tx.send(AiResult::Proposal(result));
+            let _ = tx.send(AiResult::Proposal {
+                result,
+                host,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
         });
     }
 
@@ -324,7 +474,11 @@ impl FractalOdysseyApp {
             self.ai_status = "Cancelling request…".into();
         } else if let Some(cancel) = &self.ai_models_cancel {
             cancel.cancel();
-            self.ai_models_status = "Cancelling model refresh…".into();
+            if self.ai_pending == AiWorkerKind::Test {
+                self.ai_test_status = "Cancelling connection test…".into();
+            } else {
+                self.ai_models_status = "Cancelling model refresh…".into();
+            }
         }
     }
 
@@ -762,6 +916,60 @@ impl FractalOdysseyApp {
             }
         }
 
+        // AI Fractal Lab progress events and accepted specs.
+        let mut lab_events = Vec::new();
+        if let Some(rx) = &self.ai_lab_progress_rx {
+            while let Ok(ev) = rx.try_recv() {
+                lab_events.push(ev);
+            }
+        }
+        for ev in lab_events {
+            match ev {
+                crate::ai_fractal::GenerationProgress::Succeeded(spec) => {
+                    self.ai_lab.busy = false;
+                    self.ai_lab.cancel = None;
+                    self.ai_lab_progress_rx = None;
+                    self.ai_lab.progress =
+                        crate::ai_fractal::GenerationProgress::Succeeded(spec.clone());
+                    // Keep the result as a candidate until the user applies it.
+                    self.ai_lab.pending_spec = Some(spec);
+                    let elapsed = self
+                        .ai_lab
+                        .request_started
+                        .take()
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let host = ai::endpoint_host_label(&self.ai_base);
+                    self.ai_record_log(&host, true, elapsed, "proposal ready");
+                }
+                crate::ai_fractal::GenerationProgress::Failed(reason) => {
+                    self.ai_lab.busy = false;
+                    self.ai_lab.cancel = None;
+                    self.ai_lab_progress_rx = None;
+                    self.ai_lab.last_error = Some(reason.clone());
+                    self.ai_lab_record_failure(reason.clone());
+                    self.ai_lab.progress = crate::ai_fractal::GenerationProgress::Failed(reason);
+                    let elapsed = self
+                        .ai_lab
+                        .request_started
+                        .take()
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let host = ai::endpoint_host_label(&self.ai_base);
+                    let detail = self.ai_lab.last_error.clone().unwrap_or_default();
+                    self.ai_record_log(&host, false, elapsed, &detail);
+                }
+                crate::ai_fractal::GenerationProgress::AutoRepairing { attempt, reason } => {
+                    self.ai_lab_record_failure(reason.clone());
+                    self.ai_lab.progress =
+                        crate::ai_fractal::GenerationProgress::AutoRepairing { attempt, reason };
+                }
+                other => {
+                    self.ai_lab.progress = other;
+                }
+            }
+        }
+
         // AI results
         let mut ai_results = Vec::new();
         while let Ok(r) = self.ai_rx.try_recv() {
@@ -769,14 +977,19 @@ impl FractalOdysseyApp {
         }
         for r in ai_results {
             match r {
-                AiResult::Models(res) => {
+                AiResult::Models {
+                    result,
+                    host,
+                    elapsed_ms,
+                } => {
                     if self.ai_pending == AiWorkerKind::Models {
                         self.ai_pending = AiWorkerKind::None;
                     }
                     self.ai_models_cancel = None;
-                    match res {
+                    match result {
                         Ok(list) => {
                             self.ai_models_status = format!("{} model(s) available.", list.len());
+                            self.ai_record_log(&host, true, elapsed_ms, "models refreshed");
                             if !list.iter().any(|m| m == &self.ai_model)
                                 || self.ai_model == AiProvider::LmStudio.default_model()
                             {
@@ -787,6 +1000,7 @@ impl FractalOdysseyApp {
                             self.ai_models = list;
                         }
                         Err(e) => {
+                            self.ai_record_log(&host, false, elapsed_ms, &e);
                             self.ai_models_status = if e.contains("cancelled") {
                                 "Model refresh cancelled.".into()
                             } else {
@@ -795,15 +1009,44 @@ impl FractalOdysseyApp {
                         }
                     }
                 }
-                AiResult::Proposal(res) => {
+                AiResult::Test {
+                    result,
+                    host,
+                    elapsed_ms,
+                } => {
+                    if self.ai_pending == AiWorkerKind::Test {
+                        self.ai_pending = AiWorkerKind::None;
+                    }
+                    self.ai_models_cancel = None;
+                    match result {
+                        Ok(msg) => {
+                            self.ai_record_log(&host, true, elapsed_ms, "connection test");
+                            self.ai_test_status = msg;
+                        }
+                        Err(e) => {
+                            if e.contains("cancelled") {
+                                self.ai_test_status = "Connection test cancelled.".into();
+                            } else {
+                                self.ai_record_log(&host, false, elapsed_ms, &e);
+                                self.ai_test_status = e;
+                            }
+                        }
+                    }
+                }
+                AiResult::Proposal {
+                    result,
+                    host,
+                    elapsed_ms,
+                } => {
                     self.ai_busy = false;
                     self.ai_pending = AiWorkerKind::None;
                     self.ai_vision_requested = false;
                     self.ai_vision_waiting = false;
                     self.ai_vision_frames = 0;
                     self.ai_cancel = None;
-                    match res {
+                    match result {
                         Ok(p) => {
+                            self.ai_record_log(&host, true, elapsed_ms, "proposal ready");
                             self.ai_status = format!("Proposal ready: {}", p.summary);
                             self.ai_error = None;
                             self.ai_proposal = Some(p);
@@ -813,6 +1056,7 @@ impl FractalOdysseyApp {
                                 self.ai_status = "Request cancelled.".into();
                                 self.ai_error = None;
                             } else {
+                                self.ai_record_log(&host, false, elapsed_ms, &e);
                                 self.ai_status = "No proposal.".into();
                                 self.ai_error = Some(e);
                             }
@@ -994,6 +1238,9 @@ impl FractalOdysseyApp {
             if let Some(cancel) = &self.ai_models_cancel {
                 cancel.cancel();
             }
+            if let Some(cancel) = &self.ai_lab.cancel {
+                cancel.cancel();
+            }
             self.flush_project_save();
         }
 
@@ -1083,6 +1330,40 @@ impl FractalOdysseyApp {
             .ok()
             .filter(|s| !s.trim().is_empty());
         for (image, user_path) in shots {
+            if self.ai_lab.critique_waiting && self.ai_lab.pending_critique.is_some() {
+                let [w, h] = image.size;
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for p in &image.pixels {
+                    rgba.extend_from_slice(&p.to_array());
+                }
+                let pending = self.ai_lab.pending_critique.take().unwrap();
+                self.ai_lab.critique_waiting = false;
+                self.ai_lab.critique_frames = 0;
+                match ai::encode_vision_png(&rgba, w as u32, h as u32) {
+                    Ok(png) => {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                        let (current, directive) = pending;
+                        self.ai_lab_start_request(
+                            crate::ai_fractal::GenerationRequest::VisualCritique {
+                                current,
+                                viewport_png_b64: b64,
+                                directive,
+                            },
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        self.ai_lab.last_error = Some(format!(
+                            "VLM viewport capture failed: {e}. The AI request was not sent."
+                        ));
+                        self.toast(format!(
+                            "VLM viewport capture failed: {e}. The AI request was not sent."
+                        ));
+                    }
+                }
+                continue;
+            }
             if self.ai_vision_requested && self.ai_vision_waiting {
                 // This screenshot belongs to the VLM request: consume it and
                 // start the AI worker instead of saving a screenshot file.
@@ -1143,6 +1424,20 @@ impl FractalOdysseyApp {
                     }
                 }
                 Err(e) => self.toast(format!("Could not save screenshot: {e}")),
+            }
+        }
+        // AI Lab visual critique screenshot timeout.
+        if self.ai_lab.critique_waiting {
+            self.ai_lab.critique_frames = self.ai_lab.critique_frames.saturating_add(1);
+            if self.ai_lab.critique_frames > 600 {
+                self.ai_lab.critique_waiting = false;
+                self.ai_lab.critique_frames = 0;
+                self.ai_lab.pending_critique = None;
+                self.ai_lab.last_error =
+                    Some("VLM viewport capture timed out before the screenshot arrived.".into());
+                self.toast("VLM viewport capture timed out.");
+            } else {
+                ctx.request_repaint();
             }
         }
         // VLM screenshot timeout: give up cleanly if no Screenshot event arrives

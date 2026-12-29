@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 /// PNG text chunk key used to embed a serialized `SceneDocument` in exports.
 pub const PNG_SCENE_METADATA_KEY: &str = "fractal_odyssey_scene";
+pub const PNG_AI_SPEC_METADATA_KEY: &str = "fractal_odyssey_ai_spec";
 
 /// Motion-blur video keeps one u16 RGBA accumulator plus one RGBA frame in
 /// memory at the same time (8 + 4 bytes per final pixel). Reject requests above
@@ -382,7 +383,7 @@ pub struct ExportRenderer {
     post_layout: wgpu::BindGroupLayout,
     compute_pl: wgpu::PipelineLayout,
     post_pl: wgpu::PipelineLayout,
-    shader_formula: FormulaId,
+    shader_key: String,
     empty_bg: wgpu::BindGroup,
     compute_uniform: wgpu::Buffer,
     post_uniform: wgpu::Buffer,
@@ -403,10 +404,18 @@ fn build_export_pipelines(
     post_pl: &wgpu::PipelineLayout,
     formula: FormulaId,
 ) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
-    let source = export_shader_source(formula);
+    build_export_pipelines_from_source(device, compute_pl, post_pl, &export_shader_source(formula))
+}
+
+fn build_export_pipelines_from_source(
+    device: &wgpu::Device,
+    compute_pl: &wgpu::PipelineLayout,
+    post_pl: &wgpu::PipelineLayout,
+    source: &str,
+) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("fo-export-shader"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        source: wgpu::ShaderSource::Wgsl(source.to_string().into()),
     });
     let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("fo-export-compute-pipeline"),
@@ -541,7 +550,7 @@ impl ExportRenderer {
             post_layout,
             compute_pl,
             post_pl,
-            shader_formula: FormulaId::Mandelbulb,
+            shader_key: format!("builtin-{:?}", FormulaId::Mandelbulb),
             empty_bg,
             compute_uniform,
             post_uniform,
@@ -549,15 +558,35 @@ impl ExportRenderer {
         }
     }
 
-    fn ensure_formula(&mut self, formula: FormulaId) {
-        if self.shader_formula == formula {
+    fn ensure_scene_shader(&mut self, scene: &ScenePreset) {
+        let (key, source) = {
+            if let Some(spec) = &scene.ai_fractal {
+                match crate::ai_fractal::wgsl_template::source_for_spec(spec) {
+                    Ok(src) => (format!("ai-{:x}", crate::shaders::hash_source(&src)), src),
+                    Err(_) => (
+                        format!("builtin-{:?}", scene.formula),
+                        export_shader_source(scene.formula),
+                    ),
+                }
+            } else {
+                (
+                    format!("builtin-{:?}", scene.formula),
+                    export_shader_source(scene.formula),
+                )
+            }
+        };
+        if self.shader_key == key {
             return;
         }
-        let (compute_pipeline, post_pipeline) =
-            build_export_pipelines(&self.device, &self.compute_pl, &self.post_pl, formula);
+        let (compute_pipeline, post_pipeline) = build_export_pipelines_from_source(
+            &self.device,
+            &self.compute_pl,
+            &self.post_pl,
+            &source,
+        );
         self.compute_pipeline = compute_pipeline;
         self.post_pipeline = post_pipeline;
-        self.shader_formula = formula;
+        self.shader_key = key;
     }
 
     fn ensure_targets(&mut self, size: [u32; 2]) -> Result<(), String> {
@@ -670,7 +699,7 @@ impl ExportRenderer {
         supersample: u32,
         control: &ExportControl,
     ) -> Result<image::RgbaImage, String> {
-        self.ensure_formula(scene.formula);
+        self.ensure_scene_shader(scene);
         let ss = supersample.clamp(1, 3);
         let rw = tile_final[0] * ss;
         let rh = tile_final[1] * ss;
@@ -2122,6 +2151,14 @@ pub fn write_png_with_scene(
     }
     let json = crate::storage::scene_document_to_json(doc)?;
     let ascii = json_ascii_safe(&json);
+    let ai_ascii = match &doc.scene.ai_fractal {
+        Some(spec) => {
+            let spec_json = serde_json::to_string(spec)
+                .map_err(|e| format!("Cannot serialize AI fractal metadata: {e}"))?;
+            Some(json_ascii_safe(&spec_json))
+        }
+        None => None,
+    };
     let file = std::fs::File::create(path)
         .map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), img.width(), img.height());
@@ -2130,6 +2167,11 @@ pub fn write_png_with_scene(
     encoder
         .add_text_chunk(PNG_SCENE_METADATA_KEY.to_string(), ascii)
         .map_err(|e| format!("Could not add PNG scene metadata: {e}"))?;
+    if let Some(ai_ascii) = ai_ascii {
+        encoder
+            .add_text_chunk(PNG_AI_SPEC_METADATA_KEY.to_string(), ai_ascii)
+            .map_err(|e| format!("Could not add PNG AI fractal metadata: {e}"))?;
+    }
     let mut writer = encoder
         .write_header()
         .map_err(|e| format!("Could not write PNG header to {}: {e}", path.display()))?;
@@ -2142,8 +2184,8 @@ pub fn write_png_with_scene(
     Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
 }
 
-/// Read the raw scene-metadata text from a PNG `tEXt`, `zTXt` or `iTXt` chunk.
-fn read_scene_metadata_text(path: &Path) -> Result<String, String> {
+/// Read one metadata key from PNG `tEXt`, `zTXt` or `iTXt` chunks.
+fn read_png_metadata_text(path: &Path, key: &str) -> Result<String, String> {
     let file =
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -2154,38 +2196,39 @@ fn read_scene_metadata_text(path: &Path) -> Result<String, String> {
     if let Some(c) = info
         .uncompressed_latin1_text
         .iter()
-        .find(|c| c.keyword == PNG_SCENE_METADATA_KEY)
+        .find(|c| c.keyword == key)
     {
         return Ok(c.text.clone());
     }
     if let Some(c) = info
         .compressed_latin1_text
         .iter()
-        .find(|c| c.keyword == PNG_SCENE_METADATA_KEY)
+        .find(|c| c.keyword == key)
     {
         return c.get_text().map_err(|e| {
             format!(
-                "Could not decompress PNG scene metadata in {}: {e}",
+                "Could not decompress PNG metadata '{key}' in {}: {e}",
                 path.display()
             )
         });
     }
-    if let Some(c) = info
-        .utf8_text
-        .iter()
-        .find(|c| c.keyword == PNG_SCENE_METADATA_KEY)
-    {
+    if let Some(c) = info.utf8_text.iter().find(|c| c.keyword == key) {
         return c.get_text().map_err(|e| {
             format!(
-                "Could not decode PNG scene metadata in {}: {e}",
+                "Could not decode PNG metadata '{key}' in {}: {e}",
                 path.display()
             )
         });
     }
     Err(format!(
-        "No FRACTAL ODYSSEY scene metadata ('{PNG_SCENE_METADATA_KEY}') found in {}. Only PNG stills exported by FRACTAL ODYSSEY carry scene data.",
+        "No FRACTAL ODYSSEY scene metadata ('{key}') found in {}. Only PNG stills exported by FRACTAL ODYSSEY carry scene data.",
         path.display()
     ))
+}
+
+/// Read the raw scene-metadata text from a PNG `tEXt`, `zTXt` or `iTXt` chunk.
+fn read_scene_metadata_text(path: &Path) -> Result<String, String> {
+    read_png_metadata_text(path, PNG_SCENE_METADATA_KEY)
 }
 
 /// Read FRACTAL ODYSSEY scene metadata embedded in a PNG (tEXt/zTXt/iTXt).
@@ -2195,6 +2238,15 @@ pub fn read_scene_document_from_png(path: &Path) -> Result<SceneDocument, String
     let text = read_scene_metadata_text(path)?;
     let mut doc = crate::storage::parse_scene_document(&text)
         .map_err(|e| format!("Invalid scene metadata in {}: {e}", path.display()))?;
+    if doc.scene.ai_fractal.is_none() {
+        if let Ok(ai_text) = read_png_metadata_text(path, PNG_AI_SPEC_METADATA_KEY) {
+            if let Ok(mut spec) = serde_json::from_str::<crate::ai_fractal::AiFractalSpec>(&ai_text)
+            {
+                spec.sanitize();
+                doc.scene.ai_fractal = Some(spec);
+            }
+        }
+    }
     let _ = doc.validate();
     Ok(doc)
 }
@@ -2213,6 +2265,27 @@ mod tests {
             "fo_export_test_{tag}_{}_{nanos}.png",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn png_ai_spec_chunk_round_trips_alongside_scene_metadata() {
+        let path = temp_path("ai_meta");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([12, 34, 56, 255]));
+        let spec = crate::ai_fractal::AiFractalSpec {
+            id: "glass-orchid".into(),
+            name: "Glass Orchid".into(),
+            description: "AI metadata test".into(),
+            ..Default::default()
+        };
+        let mut doc = SceneDocument::default();
+        doc.scene.ai_fractal = Some(spec.clone());
+        write_png_with_scene(&path, &img, &doc).unwrap();
+        assert!(read_png_metadata_text(&path, PNG_AI_SPEC_METADATA_KEY).is_ok());
+        let loaded = read_scene_document_from_png(&path).unwrap();
+        let got = loaded.scene.ai_fractal.expect("AI spec restored");
+        assert_eq!(got.id, spec.id);
+        assert_eq!(got.name, spec.name);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

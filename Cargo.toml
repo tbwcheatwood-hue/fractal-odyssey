@@ -26,6 +26,11 @@ ron = "0.8"
 png = "0.18"
 flate2 = "1"
 base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+rcgen = "0.13"
 
 [profile.release]
 opt-level = 3

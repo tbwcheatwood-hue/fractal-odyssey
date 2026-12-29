@@ -341,13 +341,27 @@ mod tests {
     fn project_round_trips_through_json() {
         let mut p = Project::default();
         p.settings.base_speed = 2.5;
+        p.settings.ai_base = "https://lan.example:8443/v1".into();
+        p.settings.ai_model = "qwen2.5".into();
+        p.settings.ai_allow_remote = true;
+        p.settings.ai_ca_cert_path = "/tmp/lan-ca.pem".into();
+        p.settings.ai_timeout_s = 45;
         p.bookmarks.push(crate::model::Bookmark::default());
         let text = serde_json::to_string_pretty(&p).unwrap();
         let mut back: Project = serde_json::from_str(&text).unwrap();
         let fixes = back.validate();
         assert!(fixes.is_empty());
         assert!((back.settings.base_speed - 2.5).abs() < 1e-6);
+        assert_eq!(back.settings.ai_base, "https://lan.example:8443/v1");
+        assert_eq!(back.settings.ai_model, "qwen2.5");
+        assert!(back.settings.ai_allow_remote);
+        assert_eq!(back.settings.ai_ca_cert_path, "/tmp/lan-ca.pem");
+        assert_eq!(back.settings.ai_timeout_s, 45);
         assert_eq!(back.bookmarks.len(), 1);
+        // Old projects without AI fields stay safe: loopback only, remote off.
+        let old: Project = serde_json::from_str("{\"schema_version\":1}").unwrap();
+        assert!(!old.settings.ai_allow_remote);
+        assert!(old.settings.ai_base.starts_with("http://127.0.0.1"));
     }
 }
 

@@ -486,6 +486,16 @@ pub fn load_user_worlds_from(dir: &Path) -> (Vec<WorldPreset>, Vec<String>) {
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
+    // AI Fractal Lab worlds live beside RON presets as `ai_<slug>.json`.
+    let (ai_worlds, ai_errors) = crate::ai_fractal::persistence::load_ai_worlds_from(dir);
+    errors.extend(ai_errors);
+    for ai in ai_worlds {
+        if let Some(pos) = worlds.iter().position(|w| w.id == ai.id) {
+            worlds[pos] = ai;
+        } else {
+            worlds.push(ai);
+        }
+    }
     worlds.sort_by(|a, b| a.id.cmp(&b.id));
     (worlds, errors)
 }
@@ -1628,6 +1638,7 @@ pub fn interpolate_presets(a: &WorldPreset, b: &WorldPreset, t: f32) -> WorldPre
         animation: lerp_animation(&a.scene.animation, &b.scene.animation, t),
         tags: out.tags.clone(),
         experimental: a.scene.experimental || b.scene.experimental || cross_formula,
+        ai_fractal: None,
     };
     scene.validate();
     out.scene = scene;
@@ -1731,6 +1742,31 @@ mod ron_and_morph_tests {
         assert!(worlds
             .iter()
             .any(|w| w.id == "golden-cathedral" && w.name == "My Override"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_worlds_load_from_json_folder_with_ai_tag() {
+        let dir = temp_dir("ai");
+        let spec = crate::ai_fractal::schema::AiFractalSpec {
+            id: "test-genome".into(),
+            name: "Test Genome".into(),
+            description: "AI test world".into(),
+            ..Default::default()
+        };
+        let scene = ScenePreset {
+            ai_fractal: Some(spec.clone()),
+            ..Default::default()
+        };
+        crate::ai_fractal::persistence::save_ai_world_to(&dir, &scene, &spec).unwrap();
+        fs::write(dir.join("other.json"), "{}").unwrap();
+        let (worlds, errors) = load_user_worlds_from(&dir);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(worlds.len(), 1);
+        let w = &worlds[0];
+        assert!(w.custom);
+        assert!(w.tags.iter().any(|t| t == "AI"));
+        assert_eq!(w.scene.ai_fractal.as_ref().unwrap().id, "test-genome");
         let _ = fs::remove_dir_all(&dir);
     }
 

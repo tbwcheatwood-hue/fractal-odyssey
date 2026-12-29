@@ -480,10 +480,15 @@ pub struct AiFractalSpec {
     pub name: String,
     pub description: String,
     pub prompt: String,
+    /// Model label that made this spec. Empty for manual, built-in or imported specs.
+    /// Never holds an endpoint, API key or other secret.
+    pub model: String,
     pub parent_ids: Vec<String>,
     pub mode: AiFractalMode,
     pub camera: AiCameraHint,
     pub palette: AiPaletteHint,
+    pub tags: Vec<String>,
+    pub favorite: bool,
     pub created_unix: u64,
 }
 
@@ -495,10 +500,13 @@ impl Default for AiFractalSpec {
             name: "AI Fractal".into(),
             description: "An invented fractal".into(),
             prompt: String::new(),
+            model: String::new(),
             parent_ids: Vec::new(),
             mode: AiFractalMode::default(),
             camera: AiCameraHint::default(),
             palette: AiPaletteHint::default(),
+            tags: Vec::new(),
+            favorite: false,
             created_unix: 0,
         }
     }
@@ -511,6 +519,26 @@ impl AiFractalSpec {
         self.name = clean_text(&self.name, 72, "AI Fractal");
         self.description = clean_text(&self.description, 600, "");
         self.prompt = clean_text(&self.prompt, 1200, "");
+        let model = self.model.trim().chars().take(80).collect::<String>();
+        self.model = if model.to_ascii_lowercase().starts_with("http")
+            || model.to_ascii_lowercase().contains("api_key")
+            || model.to_ascii_lowercase().contains("bearer")
+        {
+            String::new()
+        } else {
+            model
+        };
+        let mut tags = Vec::new();
+        for tag in self.tags.drain(..).take(24) {
+            let tag = clean_text(&tag, 24, "");
+            if !tag.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(&tag)) {
+                tags.push(tag);
+            }
+            if tags.len() >= 8 {
+                break;
+            }
+        }
+        self.tags = tags;
         self.parent_ids.retain(|s| !s.trim().is_empty());
         self.parent_ids.truncate(8);
         for p in &mut self.parent_ids {

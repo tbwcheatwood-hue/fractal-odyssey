@@ -454,12 +454,17 @@ pub fn spawn_generation_worker(
     let (tx, rx) = channel::<GenerationProgress>();
     std::thread::spawn(move || {
         let guidance = settings.guidance.clone();
+        let model = settings.model.clone();
         let mut llm = HttpLlmClient { settings };
         let mut probe = ChannelProbeRunner {
             tx: probe_tx,
             timeout: Duration::from_secs(45),
         };
-        let mut emit = |progress: GenerationProgress| {
+        let mut emit = |mut progress: GenerationProgress| {
+            if let GenerationProgress::Succeeded(spec) = &mut progress {
+                spec.model = model.clone();
+                spec.sanitize();
+            }
             let _ = tx.send(progress);
         };
         let _ = run_generation_loop_inner(

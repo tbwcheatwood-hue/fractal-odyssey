@@ -48,7 +48,7 @@ impl FractalOdysseyApp {
 
     /// Queue the latest project snapshot on the coalescing save worker.
     pub(crate) fn save_project_now(&mut self) {
-        if !self.prepare_project_save() {
+        if crate::storage::ai_modal_tour_active() || !self.prepare_project_save() {
             return;
         }
         self.save_worker.schedule(self.project.clone());
@@ -58,6 +58,9 @@ impl FractalOdysseyApp {
 
     /// Write the current project synchronously through the save worker.
     pub(crate) fn flush_project_save(&mut self) {
+        if crate::storage::ai_modal_tour_active() {
+            return;
+        }
         if !self.prepare_project_save() {
             return;
         }
@@ -149,6 +152,10 @@ impl FractalOdysseyApp {
                 };
                 if let Ok(report) = &result {
                     self.ai_lab.last_report = Some(report.clone());
+                    self.ai_lab.probe_count = self.ai_lab.probe_count.saturating_add(1);
+                    if report.verdict.is_pass() {
+                        self.ai_lab.probe_passed = self.ai_lab.probe_passed.saturating_add(1);
+                    }
                 }
                 let _ = req.reply.send(result);
             }
@@ -926,28 +933,45 @@ impl FractalOdysseyApp {
         for ev in lab_events {
             match ev {
                 crate::ai_fractal::GenerationProgress::Succeeded(spec) => {
-                    self.ai_lab.busy = false;
                     self.ai_lab.cancel = None;
                     self.ai_lab_progress_rx = None;
-                    self.ai_lab.progress =
-                        crate::ai_fractal::GenerationProgress::Succeeded(spec.clone());
-                    // Keep the result as a candidate until the user applies it.
-                    self.ai_lab.pending_spec = Some(spec);
                     let elapsed = self
                         .ai_lab
                         .request_started
                         .take()
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(0);
+                    self.ai_lab.last_elapsed_ms = elapsed;
+                    self.ai_lab.batch_results.push(spec.clone());
+                    self.ai_lab.batch_results.truncate(4);
                     let host = ai::endpoint_host_label(&self.ai_base);
-                    self.ai_record_log(&host, true, elapsed, "proposal ready");
+                    let item = self.ai_lab.batch_results.len();
+                    self.ai_record_log(&host, true, elapsed, &format!("candidate {item} ready"));
+                    if self.ai_lab.batch_left > 0 && self.ai_lab.batch_request.is_some() {
+                        self.ai_lab.batch_left -= 1;
+                        self.ai_lab_spawn_batch_next();
+                    } else {
+                        self.ai_lab.busy = false;
+                        self.ai_lab.batch_request = None;
+                        self.ai_lab.progress =
+                            crate::ai_fractal::GenerationProgress::Succeeded(spec.clone());
+                        // Keep the last candidate for comparison until applied.
+                        self.ai_lab.pending_spec = Some(spec);
+                        self.ai_lab_save_draft();
+                    }
                 }
                 crate::ai_fractal::GenerationProgress::Failed(reason) => {
                     self.ai_lab.busy = false;
                     self.ai_lab.cancel = None;
+                    self.ai_lab.batch_left = 0;
+                    self.ai_lab.batch_request = None;
                     self.ai_lab_progress_rx = None;
                     self.ai_lab.last_error = Some(reason.clone());
+                    self.ai_lab.total_failures = self.ai_lab.total_failures.saturating_add(1);
                     self.ai_lab_record_failure(reason.clone());
+                    if self.ai_lab.pending_spec.is_none() {
+                        self.ai_lab.pending_spec = self.ai_lab.batch_results.last().cloned();
+                    }
                     self.ai_lab.progress = crate::ai_fractal::GenerationProgress::Failed(reason);
                     let elapsed = self
                         .ai_lab
@@ -955,11 +979,14 @@ impl FractalOdysseyApp {
                         .take()
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(0);
+                    self.ai_lab.last_elapsed_ms = elapsed;
                     let host = ai::endpoint_host_label(&self.ai_base);
                     let detail = self.ai_lab.last_error.clone().unwrap_or_default();
                     self.ai_record_log(&host, false, elapsed, &detail);
+                    self.ai_lab_save_draft();
                 }
                 crate::ai_fractal::GenerationProgress::AutoRepairing { attempt, reason } => {
+                    self.ai_lab.total_retries = self.ai_lab.total_retries.saturating_add(1);
                     self.ai_lab_record_failure(reason.clone());
                     self.ai_lab.progress =
                         crate::ai_fractal::GenerationProgress::AutoRepairing { attempt, reason };
@@ -1285,6 +1312,7 @@ impl eframe::App for FractalOdysseyApp {
         self.frame_ms_smooth += (real_dt * 1000.0 - self.frame_ms_smooth) * 0.1;
 
         self.poll_screenshot(ctx);
+        crate::tour::tick_ai_modals(self, ctx);
         crate::tour::tick(self, ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));

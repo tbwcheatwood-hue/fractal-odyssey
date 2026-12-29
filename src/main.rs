@@ -22,6 +22,7 @@ USAGE:\n\
   fractal-odyssey --gallery [--out-dir DIR] [--width N --height N --samples N --quality NAME]\n\
   fractal-odyssey --ui-shot FILE.png  Open the desktop app, save one framebuffer screenshot, then exit\n\
   fractal-odyssey --qa-tour DIR      Run the automated in-app acceptance tour and write screenshots/logs to DIR\n\
+  fractal-odyssey --ai-modal-tour DIR  Open both AI modals with sample state, save screenshots to DIR, then exit\n\
   fractal-odyssey --version\n\
 \n\
 CAPTURE OPTIONS:\n\
@@ -344,6 +345,35 @@ fn main() {
         };
         std::env::set_var("FRACTAL_ODYSSEY_TOUR", dir);
         if let Err(e) = run_gui() {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args[0] == "--ai-modal-tour" {
+        let Some(dir) = args.get(1) else {
+            eprintln!("--ai-modal-tour needs an output directory.");
+            std::process::exit(2);
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_root = std::env::temp_dir().join(format!(
+            "fractal-odyssey-ai-modal-tour-{}-{stamp}",
+            std::process::id()
+        ));
+        let temp_worlds = temp_root.join("worlds");
+        if let Err(e) = std::fs::create_dir_all(&temp_worlds) {
+            eprintln!("Could not create temporary tour folder: {e}");
+            std::process::exit(1);
+        }
+        std::env::set_var("FRACTAL_ODYSSEY_HOME", &temp_root);
+        std::env::set_var("FRACTAL_ODYSSEY_WORLDS_DIR", &temp_worlds);
+        std::env::set_var("FRACTAL_ODYSSEY_AI_MODAL_TOUR", dir);
+        let result = run_gui();
+        let _ = std::fs::remove_dir_all(&temp_root);
+        if let Err(e) = result {
             eprintln!("Error: {e}");
             std::process::exit(1);
         }

@@ -12,9 +12,60 @@ use crate::state::document::CustomFormulaRef;
 use crate::worlds;
 use eframe::egui;
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiPromptPreset {
+    pub name: String,
+    pub prompt: String,
+    pub guidance: String,
+}
+
+fn default_presets() -> Vec<AiPromptPreset> {
+    vec![
+        AiPromptPreset {
+            name: "Cinematic glow".into(),
+            prompt: "Bioluminescent coral cathedral at night".into(),
+            guidance: "Use rich rim light and a deep cyan and gold palette.".into(),
+        },
+        AiPromptPreset {
+            name: "Sharp crystal".into(),
+            prompt: "Faceted crystal spire growing from frozen glass".into(),
+            guidance: "Prefer crisp folds, high contrast and a cold palette.".into(),
+        },
+        AiPromptPreset {
+            name: "Soft clouds".into(),
+            prompt: "Layered smoke clouds in slow orbit".into(),
+            guidance: "Prefer gentle folds, a low step fudge and soft fog.".into(),
+        },
+        AiPromptPreset {
+            name: "Alien machine".into(),
+            prompt: "Alien clockwork machine with orbiting rings".into(),
+            guidance: "Prefer rotational symmetry and metallic accents.".into(),
+        },
+    ]
+}
+
+/// Draft saved to disk so a crash or restart keeps the prompt and last
+/// pending proposal. It never contains an API key or endpoint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct AiLabDraft {
+    prompt: String,
+    negative_guidance: String,
+    style_guidance: String,
+    style_presets: Vec<AiPromptPreset>,
+    priority: AiLabPriority,
+    mode_custom: bool,
+    is_2d: bool,
+    batch_size: usize,
+    pending_spec: Option<AiFractalSpec>,
+    batch_results: Vec<AiFractalSpec>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum AiLabPriority {
     #[default]
     Balanced,
@@ -45,7 +96,25 @@ impl AiLabPriority {
 
 pub struct AiLabState {
     pub prompt: String,
+    pub negative_guidance: String,
+    pub style_guidance: String,
+    pub style_presets: Vec<AiPromptPreset>,
+    pub selected_preset: usize,
     pub priority: AiLabPriority,
+    pub saved_filter: String,
+    pub favorites_only: bool,
+    pub tag_draft: String,
+    pub batch_size: usize,
+    pub batch_left: usize,
+    pub batch_results: Vec<AiFractalSpec>,
+    pub batch_request: Option<GenerationRequest>,
+    pub total_requests: u32,
+    pub total_failures: u32,
+    pub total_retries: u32,
+    pub last_elapsed_ms: u64,
+    pub probe_count: u32,
+    pub probe_passed: u32,
+    pub draft_cache: String,
     pub failed_attempts: Vec<String>,
     pub pending_spec: Option<AiFractalSpec>,
     pub request_started: Option<Instant>,
@@ -78,7 +147,25 @@ impl Default for AiLabState {
     fn default() -> Self {
         Self {
             prompt: String::new(),
+            negative_guidance: String::new(),
+            style_guidance: String::new(),
+            style_presets: default_presets(),
+            selected_preset: usize::MAX,
             priority: AiLabPriority::Balanced,
+            saved_filter: String::new(),
+            favorites_only: false,
+            tag_draft: String::new(),
+            batch_size: 1,
+            batch_left: 0,
+            batch_results: Vec::new(),
+            batch_request: None,
+            total_requests: 0,
+            total_failures: 0,
+            total_retries: 0,
+            last_elapsed_ms: 0,
+            probe_count: 0,
+            probe_passed: 0,
+            draft_cache: String::new(),
             failed_attempts: Vec::new(),
             pending_spec: None,
             request_started: None,
@@ -166,6 +253,20 @@ impl FractalOdysseyApp {
         if let Some(note) = self.ai_lab.priority.instruction() {
             guidance.push(note.to_string());
         }
+        let style = self.ai_lab.style_guidance.trim();
+        if !style.is_empty() {
+            guidance.push(format!(
+                "Style guidance: {}",
+                style.chars().take(240).collect::<String>()
+            ));
+        }
+        let negative = self.ai_lab.negative_guidance.trim();
+        if !negative.is_empty() {
+            guidance.push(format!(
+                "Avoid these traits: {}",
+                negative.chars().take(240).collect::<String>()
+            ));
+        }
         for failure in self.ai_lab.failed_attempts.iter().rev().take(3) {
             guidance.push(format!(
                 "Avoid this earlier failure: {}",
@@ -184,6 +285,22 @@ impl FractalOdysseyApp {
         }
     }
 
+    pub(crate) fn ai_lab_perf_summary(&self) -> String {
+        let pass = if self.ai_lab.probe_count == 0 {
+            0.0
+        } else {
+            self.ai_lab.probe_passed as f32 / self.ai_lab.probe_count as f32 * 100.0
+        };
+        format!(
+            "Requests {} · failures {} · retries {} · last {} ms · probe pass {:.0}%",
+            self.ai_lab.total_requests,
+            self.ai_lab.total_failures,
+            self.ai_lab.total_retries,
+            self.ai_lab.last_elapsed_ms,
+            pass
+        )
+    }
+
     pub(crate) fn ai_lab_record_failure(&mut self, reason: String) {
         let reason = reason.trim().to_string();
         if reason.is_empty() {
@@ -197,6 +314,45 @@ impl FractalOdysseyApp {
         }
     }
 
+    fn ai_lab_spawn_worker(
+        &mut self,
+        request: GenerationRequest,
+        vision_png: Option<Vec<u8>>,
+    ) -> bool {
+        if let Some(cancel) = self.ai_lab.cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = AiCancel::new();
+        self.ai_lab.cancel = Some(cancel.clone());
+        self.ai_lab.busy = true;
+        self.ai_lab.last_error = None;
+        self.ai_lab.last_report = None;
+        self.ai_lab.request_started = Some(Instant::now());
+        self.ai_lab.progress = GenerationProgress::Idle;
+        self.ai_lab.total_requests = self.ai_lab.total_requests.saturating_add(1);
+        let rx = generator::spawn_generation_worker(
+            request,
+            self.ai_lab_settings(),
+            self.ai_lab_probe_tx.clone(),
+            vision_png,
+            cancel,
+        );
+        self.ai_lab_progress_rx = Some(rx);
+        true
+    }
+
+    /// Start the next candidate in an Invent batch using the same request.
+    /// The caller has already kept `busy` true and cleared `cancel`.
+    pub(crate) fn ai_lab_spawn_batch_next(&mut self) {
+        let Some(request) = self.ai_lab.batch_request.clone() else {
+            return;
+        };
+        self.ai_lab.pending_spec = None;
+        self.ai_lab_progress_rx = None;
+        let _ = self.ai_lab_spawn_worker(request, None);
+        self.ai_lab_save_draft();
+    }
+
     pub(crate) fn ai_lab_start_request(
         &mut self,
         request: GenerationRequest,
@@ -206,32 +362,23 @@ impl FractalOdysseyApp {
             self.toast("AI Fractal Lab is already generating. Cancel or wait.");
             return;
         }
-        if let Some(cancel) = self.ai_lab.cancel.take() {
-            cancel.cancel();
-        }
-        let cancel = AiCancel::new();
-        self.ai_lab.cancel = Some(cancel.clone());
-        self.ai_lab.busy = true;
-        self.ai_lab.last_error = None;
-        self.ai_lab.last_report = None;
+        self.ai_lab.batch_left = 0;
+        self.ai_lab.batch_request = None;
+        self.ai_lab.batch_results.clear();
         self.ai_lab.pending_spec = None;
-        self.ai_lab.request_started = Some(Instant::now());
-        self.ai_lab.progress = GenerationProgress::Idle;
         self.ai_lab.code_diagnostics.clear();
-        let rx = generator::spawn_generation_worker(
-            request,
-            self.ai_lab_settings(),
-            self.ai_lab_probe_tx.clone(),
-            vision_png,
-            cancel,
-        );
-        self.ai_lab_progress_rx = Some(rx);
+        self.ai_lab_spawn_worker(request, vision_png);
+        self.ai_lab_save_draft();
     }
 
     pub(crate) fn ai_lab_start_invent(&mut self, prompt: String, custom: bool, is_2d: bool) {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             self.toast("Write a fractal prompt first.");
+            return;
+        }
+        if self.ai_lab.busy {
+            self.toast("AI Fractal Lab is already generating. Cancel or wait.");
             return;
         }
         self.ai_lab.mode_custom = custom;
@@ -247,7 +394,20 @@ impl FractalOdysseyApp {
         } else {
             AiFractalMode::Genome(FoldStackSpec::default())
         };
-        self.ai_lab_start_request(GenerationRequest::Invent { prompt, mode }, None);
+        let request = GenerationRequest::Invent { prompt, mode };
+        self.ai_lab.batch_left = 0;
+        self.ai_lab.batch_request = None;
+        self.ai_lab.batch_results.clear();
+        self.ai_lab.pending_spec = None;
+        self.ai_lab.code_diagnostics.clear();
+        let count = self.ai_lab.batch_size.clamp(1, 4);
+        if count > 1 {
+            self.ai_lab.batch_left = count - 1;
+            self.ai_lab.batch_request = Some(request.clone());
+        }
+        if self.ai_lab_spawn_worker(request, None) {
+            self.ai_lab_save_draft();
+        }
     }
 
     pub(crate) fn ai_lab_start_mutate(&mut self, directive: String) {
@@ -329,6 +489,8 @@ impl FractalOdysseyApp {
             cancel.cancel();
         }
         self.ai_lab.busy = false;
+        self.ai_lab.batch_left = 0;
+        self.ai_lab.batch_request = None;
         self.ai_lab_progress_rx = None;
         self.ai_lab.pending_critique = None;
         self.ai_lab.critique_waiting = false;
@@ -524,18 +686,21 @@ impl FractalOdysseyApp {
         }
     }
 
+    /// Reproduce the exact resolved spec. The prompt and model stay as notes;
+    /// no model call is needed, so the result is the same every time.
     pub(crate) fn ai_lab_reproduce(&mut self) {
-        let Some(spec) = self.scene.ai_fractal.clone() else {
+        let Some(mut spec) = self.scene.ai_fractal.clone() else {
             self.toast("No active AI fractal to reproduce.");
             return;
         };
-        let prompt = spec.prompt.trim().to_string();
-        if prompt.is_empty() {
-            self.toast("This AI fractal has no saved prompt to reproduce.");
+        if spec.prompt.trim().is_empty() {
+            self.toast("This AI fractal has no saved prompt note.");
             return;
         }
-        let custom = matches!(spec.mode, AiFractalMode::CustomWgsl(_));
-        self.ai_lab_start_invent(prompt, custom, spec.mode.is_2d());
+        spec.reset_sliders();
+        spec.sanitize();
+        self.ai_lab_apply_spec(spec);
+        self.toast("Reproduced the saved spec. Prompt and model are kept as notes.");
     }
 
     pub(crate) fn ai_lab_mark_param_edit(&mut self) {
@@ -543,5 +708,232 @@ impl FractalOdysseyApp {
         if self.edit_dirty_since.is_none() {
             self.edit_dirty_since = Some(Instant::now());
         }
+    }
+
+    fn ai_lab_draft(&self) -> AiLabDraft {
+        AiLabDraft {
+            prompt: self.ai_lab.prompt.clone(),
+            negative_guidance: self.ai_lab.negative_guidance.clone(),
+            style_guidance: self.ai_lab.style_guidance.clone(),
+            style_presets: self.ai_lab.style_presets.clone(),
+            priority: self.ai_lab.priority,
+            mode_custom: self.ai_lab.mode_custom,
+            is_2d: self.ai_lab.is_2d,
+            batch_size: self.ai_lab.batch_size,
+            pending_spec: self.ai_lab.pending_spec.clone(),
+            batch_results: self.ai_lab.batch_results.clone(),
+        }
+    }
+
+    /// Write the prompt draft and last pending proposals to the data folder.
+    /// The file has no endpoint, API key or other secret.
+    pub(crate) fn ai_lab_save_draft(&mut self) {
+        if crate::storage::ai_modal_tour_active() {
+            return;
+        }
+        let draft = self.ai_lab_draft();
+        let Ok(json) = serde_json::to_string_pretty(&draft) else {
+            return;
+        };
+        if json == self.ai_lab.draft_cache {
+            return;
+        }
+        self.ai_lab.draft_cache = json.clone();
+        let path = crate::storage::data_dir().join("ai_lab_draft.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// Restore a draft from disk after a restart or crash. Returns true when a
+    /// draft was found and loaded.
+    pub(crate) fn ai_lab_restore_draft(&mut self) -> bool {
+        if crate::storage::ai_modal_tour_active() {
+            return false;
+        }
+        let path = crate::storage::data_dir().join("ai_lab_draft.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(mut draft) = serde_json::from_str::<AiLabDraft>(&text) else {
+            return false;
+        };
+        self.ai_lab.prompt = draft.prompt;
+        self.ai_lab.negative_guidance = draft.negative_guidance;
+        self.ai_lab.style_guidance = draft.style_guidance;
+        if !draft.style_presets.is_empty() {
+            self.ai_lab.style_presets = draft.style_presets;
+        }
+        self.ai_lab.priority = draft.priority;
+        self.ai_lab.mode_custom = draft.mode_custom;
+        self.ai_lab.is_2d = draft.is_2d;
+        self.ai_lab.batch_size = draft.batch_size.clamp(1, 4);
+        if let Some(spec) = &mut draft.pending_spec {
+            spec.sanitize();
+        }
+        for spec in &mut draft.batch_results {
+            spec.sanitize();
+        }
+        self.ai_lab.pending_spec = draft.pending_spec;
+        self.ai_lab.batch_results = draft.batch_results.into_iter().take(4).collect();
+        self.ai_lab.draft_cache = text;
+        true
+    }
+
+    pub(crate) fn ai_lab_clear_draft(&mut self) {
+        self.ai_lab.pending_spec = None;
+        self.ai_lab.batch_results.clear();
+        self.ai_lab.prompt.clear();
+        self.ai_lab.negative_guidance.clear();
+        self.ai_lab.style_guidance.clear();
+        self.ai_lab_save_draft();
+    }
+
+    /// Save favorite/tag metadata for one AI world. For the active world the
+    /// current scene is kept. For any other saved world its stored scene is
+    /// loaded first, so the active camera and metadata never overwrite it.
+    pub(crate) fn ai_lab_persist_saved_spec(&mut self, mut spec: AiFractalSpec) {
+        spec.sanitize();
+        let active = self
+            .scene
+            .ai_fractal
+            .as_ref()
+            .is_some_and(|s| s.id == spec.id);
+        let mut world_scene = if active {
+            Some(self.scene.clone())
+        } else {
+            let from_cache = self
+                .worlds_cache
+                .iter()
+                .find(|w| w.scene.ai_fractal.as_ref().is_some_and(|s| s.id == spec.id))
+                .map(|w| w.scene.clone());
+            from_cache.or_else(|| {
+                let (worlds, _) =
+                    crate::ai_fractal::persistence::load_ai_worlds_from(&worlds::user_worlds_dir());
+                worlds
+                    .into_iter()
+                    .find(|w| w.scene.ai_fractal.as_ref().is_some_and(|s| s.id == spec.id))
+                    .map(|w| w.scene)
+            })
+        };
+        let Some(mut world_scene) = world_scene.take() else {
+            self.ai_lab.last_error =
+                Some("Stored AI world file was not found; no file was changed.".into());
+            self.toast("Could not update saved AI world: its stored file was not found.");
+            return;
+        };
+        world_scene.ai_fractal = Some(spec.clone());
+        world_scene.name = spec.name.clone();
+        world_scene.description = spec.description.clone();
+        match crate::ai_fractal::persistence::save_ai_world(&world_scene, &spec) {
+            Ok(_) => {
+                self.worlds_cache = {
+                    worlds::reload_user_worlds();
+                    worlds::all_worlds()
+                };
+            }
+            Err(e) => {
+                self.ai_lab.last_error = Some(e.clone());
+                self.toast(format!("Could not update saved AI world: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn ai_lab_toggle_favorite(&mut self, id: &str) {
+        let current = self
+            .ai_lab
+            .saved_specs
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| !s.favorite);
+        let Some(favorite) = current else { return };
+        for spec in &mut self.ai_lab.saved_specs {
+            if spec.id == id {
+                spec.favorite = favorite;
+            }
+        }
+        let mut updated = None;
+        if let Some(spec) = &mut self.scene.ai_fractal {
+            if spec.id == id {
+                spec.favorite = favorite;
+                updated = Some(spec.clone());
+            }
+        }
+        if updated.is_none() {
+            updated = self.ai_lab.saved_specs.iter().find(|s| s.id == id).cloned();
+        }
+        if let Some(spec) = updated {
+            self.ai_lab_persist_saved_spec(spec);
+        }
+    }
+
+    pub(crate) fn ai_lab_add_tag(&mut self) {
+        let tag = self
+            .ai_lab
+            .tag_draft
+            .trim()
+            .chars()
+            .take(24)
+            .collect::<String>();
+        if tag.is_empty() {
+            return;
+        }
+        let Some(spec) = &mut self.scene.ai_fractal else {
+            self.toast("No active AI fractal to tag.");
+            return;
+        };
+        if !spec.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            spec.tags.push(tag);
+            spec.sanitize();
+        }
+        let updated = spec.clone();
+        self.ai_lab.tag_draft.clear();
+        for saved in &mut self.ai_lab.saved_specs {
+            if saved.id == updated.id {
+                saved.tags = updated.tags.clone();
+            }
+        }
+        self.ai_lab_persist_saved_spec(updated);
+        self.project_dirty = true;
+    }
+
+    pub(crate) fn ai_lab_remove_tag(&mut self, tag: &str) {
+        let Some(spec) = &mut self.scene.ai_fractal else {
+            return;
+        };
+        spec.tags.retain(|t| !t.eq_ignore_ascii_case(tag));
+        let updated = spec.clone();
+        for saved in &mut self.ai_lab.saved_specs {
+            if saved.id == updated.id {
+                saved.tags = updated.tags.clone();
+            }
+        }
+        self.ai_lab_persist_saved_spec(updated);
+        self.project_dirty = true;
+    }
+
+    /// Filter saved AI worlds by name, description, prompt, model or tags.
+    pub(crate) fn ai_lab_filtered_saved(&self) -> Vec<AiFractalSpec> {
+        let query = self.ai_lab.saved_filter.trim().to_ascii_lowercase();
+        self.ai_lab
+            .saved_specs
+            .iter()
+            .filter(|s| !self.ai_lab.favorites_only || s.favorite)
+            .filter(|s| {
+                query.is_empty()
+                    || s.name.to_ascii_lowercase().contains(&query)
+                    || s.description.to_ascii_lowercase().contains(&query)
+                    || s.prompt.to_ascii_lowercase().contains(&query)
+                    || s.model.to_ascii_lowercase().contains(&query)
+                    || s.tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect()
     }
 }

@@ -77,6 +77,92 @@ fn morph_preview_world(from_id: &str, to_id: &str, t: f32) -> Option<crate::mode
     ))
 }
 
+/// Automated screenshot tour for the two AI modals. Set
+/// `FRACTAL_ODYSSEY_AI_MODAL_TOUR=<output dir>` or run `--ai-modal-tour DIR`.
+/// It opens the real modals with sample state, requests screenshots and closes
+/// the window. It never sends a model request.
+#[allow(dead_code)]
+pub(crate) fn tick_ai_modals(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let Ok(dir) = std::env::var("FRACTAL_ODYSSEY_AI_MODAL_TOUR") else {
+        return;
+    };
+    if dir.trim().is_empty() {
+        return;
+    }
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::SeqCst) {
+        return;
+    }
+    let f = FRAME.fetch_add(1, Ordering::SeqCst) + 1;
+    let dir = PathBuf::from(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    match f {
+        10 => {
+            app.ai_models = vec!["local-model".into(), "vision-model".into()];
+            app.ai_models_status = "2 model(s) available.".into();
+            app.ai_test_status = "Connection OK · 127.0.0.1:1234 · 2 model(s) available.".into();
+            app.ai_request_log = vec!["127.0.0.1:1234 · OK · 25 ms · connection test".into()];
+            app.open_modal(ctx, Modal::Ai);
+            log_line(&dir, "ai modal tour: opened AI Director");
+        }
+        30 => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                dir.join("ai_director.png").display().to_string(),
+            )));
+        }
+        70 => {
+            app.ai_models = vec!["local-model".into()];
+            app.open_modal(ctx, Modal::AiLab);
+            let builtin = crate::ai_fractal::presets::builtin_ai_specs();
+            if let Some(first) = builtin.first() {
+                app.ai_lab_load_builtin(first.clone());
+            }
+            let mut saved = builtin.clone();
+            if saved.len() > 2 {
+                saved[1].favorite = true;
+                saved[1].tags.push("demo".into());
+            }
+            app.ai_lab.saved_specs = saved;
+            app.ai_lab.pending_spec = builtin.get(1).cloned();
+            app.ai_lab.batch_results = builtin.iter().take(3).cloned().collect();
+            app.ai_lab.failed_attempts = vec!["Only 2.0% of rays hit geometry".into()];
+            app.ai_lab.progress = crate::ai_fractal::GenerationProgress::Failed(
+                "Only 2.0% of rays hit geometry".into(),
+            );
+            app.ai_lab.total_requests = 3;
+            app.ai_lab.total_failures = 1;
+            app.ai_lab.total_retries = 2;
+            app.ai_lab.last_elapsed_ms = 1840;
+            app.ai_lab.probe_count = 5;
+            app.ai_lab.probe_passed = 4;
+            app.toast_msg = None;
+            app.ai_lab.last_report = Some(crate::ai_fractal::ProbeReport {
+                hit_rate: 0.42,
+                median_ray_dist: 1.2,
+                avg_steps: 18.0,
+                nan_rate: 0.0,
+                luma_stddev: 0.18,
+                verdict: crate::ai_fractal::ProbeVerdict::Pass,
+                suggested_camera_pos: None,
+            });
+            log_line(&dir, "ai modal tour: opened AI Lab with sample state");
+        }
+        95 => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                dir.join("ai_lab.png").display().to_string(),
+            )));
+        }
+        125 => {
+            log_line(&dir, "ai modal tour: done");
+            DONE.store(true, Ordering::SeqCst);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn tick(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
     let Ok(dir) = std::env::var("FRACTAL_ODYSSEY_TOUR") else {
         return;

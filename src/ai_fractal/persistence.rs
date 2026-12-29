@@ -51,6 +51,11 @@ fn world_preset_from_spec(scene: &ScenePreset, spec: &AiFractalSpec) -> WorldPre
     scene.description = spec.description.clone();
     scene.tags.retain(|t| !t.eq_ignore_ascii_case("AI"));
     scene.tags.push("AI".into());
+    for tag in &spec.tags {
+        if !scene.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            scene.tags.push(tag.clone());
+        }
+    }
     scene.ai_fractal = Some(spec.clone());
     let mut tags = scene.tags.clone();
     if !tags.iter().any(|t| t.eq_ignore_ascii_case("AI")) {
@@ -66,7 +71,7 @@ fn world_preset_from_spec(scene: &ScenePreset, spec: &AiFractalSpec) -> WorldPre
         guided_duration: 24.0,
         guided_loop: true,
         custom: true,
-        favorite: false,
+        favorite: spec.favorite,
         thumbnail: None,
     }
 }
@@ -190,6 +195,7 @@ pub fn load_ai_worlds_from(dir: &Path) -> (Vec<WorldPreset>, Vec<String>) {
                         continue;
                     }
                     if let Some(spec) = &mut w.scene.ai_fractal {
+                        spec.favorite = w.favorite;
                         spec.sanitize();
                     }
                     if !w.tags.iter().any(|t| t.eq_ignore_ascii_case("AI")) {

@@ -139,6 +139,13 @@ impl FractalOdysseyApp {
                     });
                     section(ui, "ABOUT");
                     ui.label(RichText::new(format!("FRACTAL ODYSSEY {} — Infinite Worlds", env!("CARGO_PKG_VERSION"))).family(display_font()).size(16.0).color(C_TEXT));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to(
+                            "Check releases on GitHub (optional, needs network)",
+                            "https://github.com/tbwcheatwood-hue/fractal-odyssey/releases",
+                        );
+                    });
+                    dim(ui, "To refresh a source checkout and the local install: run ./scripts/update_local.sh. The app itself works fully offline.");
                     dim(ui, "A native Rust + wgpu/Vulkan desktop app. Fractal worlds are evaluated live on the GPU by an original WGSL compute raymarcher, with CPU reference distance estimators for navigation and tests. The app works fully offline; the optional AI Director talks only to a local LM Studio or Ollama endpoint that you configure.");
                     dim(ui, "Fonts: Fraunces and Nunito Sans, SIL Open Font License (see assets/fonts). Reference projects studied for techniques only: Mandelbulber2 (GPL-3.0), Fracto (GPL-3.0), Sebastian Lague Ray-Marching (MIT), Godot volumetric fog demo. No source code was copied.");
                     dim(ui, "Tested vs experimental: Mandelbulb, Mandelbox, Menger, Sierpinski, KIFS, 3D Julia, Apollonian, Hybrid, Organic and the four 2D formulas are validated and reference-tested. Cross-formula blends, traced reflection, DoF and the AI director are optional/experimental; see README for the tested feature table. PDF export, audio, tiling-based gigapixel deep zoom and multi-precision 2D are not implemented.");

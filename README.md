@@ -75,6 +75,14 @@ With the default `~/.local` prefix, the installer copies the binary, bundled gal
 | App-menu launcher | `share/applications/fractal-odyssey.desktop` |
 | Desktop shortcut (default install) | `~/Desktop/fractal-odyssey.desktop` |
 
+### Refresh a source checkout and local install
+
+```bash
+./scripts/update_local.sh
+```
+
+This runs `git pull --ff-only`, builds the release binary and runs the installer. Network is needed only for the pull. The app itself stays fully offline. Settings → About shows the version, a release link and this command.
+
 ## Documentation
 
 | Guide | What is inside |
@@ -82,6 +90,7 @@ With the default `~/.local` prefix, the installer copies the binary, bundled gal
 | [Controls](docs/controls.md) | Flight, pointer capture, Orbit, Guided/Cinematic timeline, shortcuts, capture studio, 2D controls, drag-and-drop |
 | [Shaders and rendering](docs/shaders.md) | WGSL module tree, CPU↔GPU uniform contract, formula limits, double-float 2D, progressive accumulation, post-FX, pipeline cache key, custom WGSL ABI |
 | [AI Director](docs/ai-director.md) | Local endpoints, model discovery, strict JSON patches, VLM feedback, safety rules and limits |
+| [AI Fractal Lab](docs/ai-lab.md) | Prompt-to-fractal workflow, offline gallery, batch mode, provenance, share files, crash recovery, evaluation and modal screenshots |
 | [Architecture and CLI](docs/architecture.md) | Module tree (`src/state`, `src/ui`, `src/shaders`, `assets/worlds`), command bus, persistence, export pipeline, CLI/env reference, verification results, performance, licensing |
 | [Third-party notes](THIRD_PARTY.md) | Dependency and font licences, research notes |
 

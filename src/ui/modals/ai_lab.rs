@@ -11,6 +11,9 @@ use egui::{Align2, Color32, Id, RichText};
 
 impl FractalOdysseyApp {
     pub(crate) fn ai_lab_modal_ui(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let win_w = (screen.width() - 40.0).clamp(700.0, 900.0);
+        let win_h = (screen.height() - 60.0).clamp(420.0, 780.0);
         let mut open = true;
         let mut conn_action = AiConnectionAction::default();
         let mut act_invent = false;
@@ -21,6 +24,11 @@ impl FractalOdysseyApp {
         let mut act_import = false;
         let mut act_reproduce = false;
         let mut load_builtin: Option<crate::ai_fractal::AiFractalSpec> = None;
+        let mut load_saved: Option<crate::ai_fractal::AiFractalSpec> = None;
+        let mut toggle_fav: Option<String> = None;
+        let mut apply_batch: Option<crate::ai_fractal::AiFractalSpec> = None;
+        let mut add_tag = false;
+        let mut remove_tag: Option<String> = None;
         let mut act_mutate = false;
         let mut act_breed = false;
         let mut act_critique = false;
@@ -40,8 +48,10 @@ impl FractalOdysseyApp {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([920.0, 780.0])
+        .default_size([win_w, win_h])
         .min_width(700.0)
+        .max_width(win_w)
+        .max_height(win_h)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
@@ -129,6 +139,80 @@ impl FractalOdysseyApp {
 
                     // ------------------------------------------------ creation
                     section(ui, "INVENT");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Style preset").size(12.5).color(C_DIM));
+                        let names: Vec<String> = self
+                            .ai_lab
+                            .style_presets
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect();
+                        let selected = self
+                            .ai_lab
+                            .style_presets
+                            .get(self.ai_lab.selected_preset)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Select preset".into());
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("ai_lab_style_preset")
+                                .width(180.0)
+                                .selected_text(truncate_text(&selected, 30))
+                                .show_ui(ui, |ui| {
+                                    for (i, name) in names.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(self.ai_lab.selected_preset == i, name)
+                                            .clicked()
+                                        {
+                                            self.ai_lab.selected_preset = i;
+                                            if let Some(preset) =
+                                                self.ai_lab.style_presets.get(i).cloned()
+                                            {
+                                                self.ai_lab.prompt = preset.prompt;
+                                                self.ai_lab.style_guidance = preset.guidance;
+                                            }
+                                        }
+                                    }
+                                });
+                            if ui
+                                .button("Save current as preset")
+                                .on_hover_text("Save the prompt and style guidance below as a reusable preset.")
+                                .clicked()
+                                && !self.ai_lab.prompt.trim().is_empty()
+                            {
+                                let name: String = if self.ai_lab.prompt.trim().chars().count() > 28 {
+                                    format!("{}…", self.ai_lab.prompt.trim().chars().take(28).collect::<String>())
+                                } else {
+                                    self.ai_lab.prompt.trim().to_string()
+                                };
+                                self.ai_lab.style_presets.push(
+                                    crate::ai_fractal::lab::AiPromptPreset {
+                                        name,
+                                        prompt: self.ai_lab.prompt.clone(),
+                                        guidance: self.ai_lab.style_guidance.clone(),
+                                    },
+                                );
+                                self.ai_lab.selected_preset = self.ai_lab.style_presets.len() - 1;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Style guidance").size(12.5).color(C_DIM));
+                        ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.ai_lab.style_guidance)
+                                .desired_width(460.0)
+                                .hint_text("extra style notes for the model"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Negative guidance").size(12.5).color(C_DIM));
+                        ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.ai_lab.negative_guidance)
+                                .desired_width(420.0)
+                                .hint_text("traits to avoid, e.g. empty void, flat contrast"),
+                        );
+                    });
                     ui.add_enabled(
                         !busy,
                         egui::TextEdit::multiline(&mut self.ai_lab.prompt)
@@ -146,20 +230,37 @@ impl FractalOdysseyApp {
                         }
                     });
                     dim(ui, "Offline example prompts work without a model or network.");
-                    if ui
-                        .add_enabled(
-                            !busy && !self.ai_lab.prompt.trim().is_empty(),
-                            egui::Button::new(
-                                RichText::new("Invent New Fractal")
-                                    .color(C_BG)
-                                    .strong(),
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !busy && !self.ai_lab.prompt.trim().is_empty(),
+                                egui::Button::new(
+                                    RichText::new("Invent New Fractal")
+                                        .color(C_BG)
+                                        .strong(),
+                                )
+                                .fill(C_CYAN),
                             )
-                            .fill(C_CYAN),
-                        )
-                        .clicked()
-                    {
-                        act_invent = true;
-                    }
+                            .clicked()
+                        {
+                            act_invent = true;
+                        }
+                        ui.label(RichText::new("Batch").size(12.5).color(C_DIM));
+                        ui.add_enabled(
+                            !busy,
+                            egui::DragValue::new(&mut self.ai_lab.batch_size)
+                                .range(1..=4)
+                                .speed(0.1),
+                        );
+                        dim(ui, "1–4 candidates for Invent; keep the best from the contact sheet.");
+                        if ui
+                            .add_enabled(!busy && !self.ai_lab.prompt.is_empty(), egui::Button::new("Clear draft"))
+                            .on_hover_text("Clear the saved prompt draft and pending proposals.")
+                            .clicked()
+                        {
+                            self.ai_lab_clear_draft();
+                        }
+                    });
 
                     section(ui, "MUTATE CURRENT");
                     ui.horizontal(|ui| {
@@ -306,6 +407,7 @@ impl FractalOdysseyApp {
                     if let Some(summary) = self.ai_lab.probe_summary() {
                         ui.label(RichText::new(summary).size(12.0).color(C_CYAN));
                     }
+                    dim(ui, &self.ai_lab_perf_summary());
                     if let Some(err) = &self.ai_lab.last_error {
                         egui::Frame::default()
                             .fill(Color32::from_rgb(48, 22, 30))
@@ -418,6 +520,36 @@ impl FractalOdysseyApp {
                         });
                     }
 
+                    if self.ai_lab.batch_results.len() > 1 || (self.ai_lab.busy && !self.ai_lab.batch_results.is_empty()) {
+                        let total = self.ai_lab.batch_results.len() + self.ai_lab.batch_left;
+                        section(
+                            ui,
+                            &format!(
+                                "BATCH CANDIDATES ({}/{})",
+                                self.ai_lab.batch_results.len(),
+                                total.max(self.ai_lab.batch_results.len())
+                            ),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, spec) in self.ai_lab.batch_results.iter().enumerate() {
+                                let label = format!(
+                                    "{} · {} · {}",
+                                    i + 1,
+                                    truncate_text(&spec.name, 20),
+                                    spec.mode_label()
+                                );
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(label))
+                                    .on_hover_text(&spec.description)
+                                    .clicked()
+                                {
+                                    apply_batch = Some(spec.clone());
+                                }
+                            }
+                        });
+                        dim(ui, "Pick any candidate from the batch. Each one already passed the probe.");
+                    }
+
                     if !self.ai_lab.failed_attempts.is_empty() {
                         section(ui, "FAILED ATTEMPTS");
                         for reason in self.ai_lab.failed_attempts.iter().rev().take(5) {
@@ -448,6 +580,64 @@ impl FractalOdysseyApp {
                             }
                         }
                     });
+
+                    section(ui, "SAVED AI WORLDS");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Search").size(12.5).color(C_DIM));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ai_lab.saved_filter)
+                                .desired_width(240.0)
+                                .hint_text("name, tag, prompt or model"),
+                        );
+                        ui.checkbox(&mut self.ai_lab.favorites_only, "Favorites only");
+                    });
+                    let filtered = self.ai_lab_filtered_saved();
+                    if filtered.is_empty() {
+                        dim(ui, "No saved AI worlds match this filter.");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for s in filtered.iter().take(24) {
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(format!(
+                                            "{} {}",
+                                            if s.favorite { "★" } else { "☆" },
+                                            truncate_text(&s.name, 24)
+                                        )),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} · {} · {}{}",
+                                        s.mode_label(),
+                                        s.model,
+                                        s.tags.join(", "),
+                                        if s.prompt.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · prompt: {}", truncate_text(&s.prompt, 80))
+                                        }
+                                    ))
+                                    .clicked()
+                                {
+                                    load_saved = Some(s.clone());
+                                }
+                                if ui
+                                    .small_button(if s.favorite { "★" } else { "☆" })
+                                    .on_hover_text(if s.favorite {
+                                        "Remove from favorites"
+                                    } else {
+                                        "Add to favorites"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_fav = Some(s.id.clone());
+                                }
+                            }
+                        });
+                        if filtered.len() > 24 {
+                            dim(ui, &format!("Showing 24 of {} saved AI worlds.", filtered.len()));
+                        }
+                    }
 
                     // ------------------------------------------ dynamic sliders
                     section(ui, "DYNAMIC AI SLIDERS");
@@ -787,6 +977,16 @@ impl FractalOdysseyApp {
                                     .background_color(C_CYAN),
                             );
                         });
+                        if !spec.prompt.trim().is_empty() {
+                            dim(
+                                ui,
+                                &format!(
+                                    "Prompt: {} · Model: {}",
+                                    truncate_text(&spec.prompt, 100),
+                                    if spec.model.is_empty() { "not recorded" } else { &spec.model }
+                                ),
+                            );
+                        }
                         if !spec.parent_ids.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("Lineage:").size(11.5).color(C_DIM));
@@ -800,6 +1000,24 @@ impl FractalOdysseyApp {
                                 }
                             });
                         }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Tags:").size(11.5).color(C_DIM));
+                            for tag in &spec.tags {
+                                if ui.small_button(format!("{tag} ×")).on_hover_text("Remove tag").clicked() {
+                                    remove_tag = Some(tag.clone());
+                                }
+                            }
+                            if spec.tags.len() < 8 {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ai_lab.tag_draft)
+                                        .desired_width(110.0)
+                                        .hint_text("new tag"),
+                                );
+                                if ui.add_enabled(!self.ai_lab.tag_draft.trim().is_empty(), egui::Button::new("Add tag")).clicked() {
+                                    add_tag = true;
+                                }
+                            }
+                        });
                     } else {
                         dim(ui, "No active AI fractal yet. Invent or mutate one first.");
                     }
@@ -845,9 +1063,9 @@ impl FractalOdysseyApp {
                         if ui
                             .add_enabled(
                                 current.as_ref().is_some_and(|s| !s.prompt.trim().is_empty()) && !busy,
-                                egui::Button::new("Reproduce from Prompt"),
+                                egui::Button::new("Reproduce Saved Spec"),
                             )
-                            .on_hover_text("Run the saved prompt again with the same mode.")
+                            .on_hover_text("Apply the exact saved spec again. Prompt and model stay as notes.")
                             .clicked()
                         {
                             act_reproduce = true;
@@ -896,6 +1114,24 @@ impl FractalOdysseyApp {
         }
         if let Some(spec) = load_builtin {
             self.ai_lab_load_builtin(spec);
+        }
+        if let Some(spec) = load_saved {
+            self.ai_lab_apply_spec(spec);
+        }
+        if let Some(spec) = apply_batch {
+            self.ai_lab_apply_spec(spec);
+        }
+        if let Some(id) = toggle_fav {
+            self.ai_lab_toggle_favorite(&id);
+            self.ai_lab_save_draft();
+        }
+        if add_tag {
+            self.ai_lab_add_tag();
+            self.ai_lab_save_draft();
+        }
+        if let Some(tag) = remove_tag {
+            self.ai_lab_remove_tag(&tag);
+            self.ai_lab_save_draft();
         }
         if act_export {
             self.ai_lab_export_file();
@@ -948,5 +1184,6 @@ impl FractalOdysseyApp {
         if !open {
             self.modal = Modal::None;
         }
+        self.ai_lab_save_draft();
     }
 }

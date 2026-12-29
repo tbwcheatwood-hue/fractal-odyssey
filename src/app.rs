@@ -406,6 +406,7 @@ pub struct FractalOdysseyApp {
     pub(crate) cap_tile_size: u32,
     pub(crate) cap_motion_blur: u32,
     pub(crate) gallery_filter_custom: bool,
+    pub(crate) gallery_search: String,
     pub(crate) gallery_tex: HashMap<String, TextureHandle>,
     pub(crate) gallery_failed: HashSet<String>,
     pub(crate) gallery_errors: HashMap<String, String>,
@@ -630,6 +631,7 @@ impl FractalOdysseyApp {
             active_export: None,
             last_export_note: String::new(),
             gallery_filter_custom: false,
+            gallery_search: String::new(),
             gallery_tex: HashMap::new(),
             gallery_failed: HashSet::new(),
             gallery_errors: HashMap::new(),
@@ -765,6 +767,9 @@ impl FractalOdysseyApp {
             app.toast(err);
         }
         app.init_capture_path_default();
+        if app.ai_lab_restore_draft() {
+            app.toast("Recovered the AI Lab draft and last pending proposal.");
+        }
         Ok(app)
     }
 
@@ -975,6 +980,7 @@ impl FractalOdysseyApp {
             cap_tile_size: crate::pipeline_contract::DEFAULT_EXPORT_TILE,
             cap_motion_blur: 1,
             gallery_filter_custom: false,
+            gallery_search: String::new(),
             gallery_tex: HashMap::new(),
             gallery_failed: HashSet::new(),
             gallery_errors: HashMap::new(),

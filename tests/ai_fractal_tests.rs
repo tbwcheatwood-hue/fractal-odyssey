@@ -865,3 +865,55 @@ fn ai_world_persistence_round_trips_both_modes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn provenance_tags_and_favorites_sanitize_and_round_trip() {
+    let mut spec = sample_genome_spec();
+    spec.model = "http://user:secret@example.com/v1?api_key=leak".into();
+    spec.tags = vec![
+        "AI".into(),
+        "ai".into(),
+        "  crystal  ".into(),
+        "".into(),
+        "crystal".into(),
+    ];
+    spec.favorite = true;
+    spec.sanitize();
+    assert!(
+        spec.model.is_empty(),
+        "endpoint-like model labels must be dropped"
+    );
+    assert_eq!(spec.tags, vec!["AI".to_string(), "crystal".to_string()]);
+    assert!(spec.favorite);
+
+    spec.model = "qwen2.5".into();
+    let dir = std::env::temp_dir().join(format!(
+        "fo-ai-prov-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let world_path =
+        persistence::save_ai_world_to(&dir, &ScenePreset::default(), &spec).expect("save AI world");
+    let (worlds, errors) = persistence::load_ai_worlds_from(&dir);
+    assert!(errors.is_empty(), "{errors:?}");
+    let world = worlds.first().expect("world loaded");
+    assert!(world.favorite);
+    assert!(world.tags.iter().any(|t| t == "crystal"));
+    let loaded = world.scene.ai_fractal.as_ref().expect("AI spec");
+    assert_eq!(loaded.model, "qwen2.5");
+    assert_eq!(loaded.tags, spec.tags);
+    assert!(loaded.favorite);
+
+    let share = dir.join("share.json");
+    persistence::export_ai_fractal_to(&share, loaded).expect("export");
+    let imported = persistence::import_ai_fractal_from(&share).expect("import");
+    assert_eq!(imported.model, "qwen2.5");
+    assert_eq!(imported.tags, spec.tags);
+    assert!(imported.favorite);
+    assert!(world_path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

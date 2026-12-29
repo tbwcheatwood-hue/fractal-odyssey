@@ -88,7 +88,7 @@ fn genome_clockwork() -> AiFractalSpec {
     AiFractalSpec {
         id: "brass-clockwork".into(),
         name: "Brass Clockwork Vault".into(),
-        description: "Repeating Menger and kaleidoscope folds inside a metal box.".into(),
+        description: "Spherical folds and a gentle twist in a warm brass vault.".into(),
         prompt: "Brass clockwork apollonian vault".into(),
         mode: AiFractalMode::Genome(FoldStackSpec {
             steps: vec![
@@ -99,34 +99,28 @@ fn genome_clockwork() -> AiFractalSpec {
                     enabled: true,
                 },
                 FoldStep {
-                    op: FoldOpKind::KaleidoFold,
-                    params: [4.0, 0.3, 0.0, 0.0],
+                    op: FoldOpKind::SphereFold,
+                    params: [0.5, 1.0, 2.0, 0.25],
                     vec_arg: [0.0; 4],
                     enabled: true,
                 },
                 FoldStep {
-                    op: FoldOpKind::MengerFold,
-                    params: [0.5, 0.25, 0.0, 0.0],
-                    vec_arg: [0.0; 4],
-                    enabled: true,
-                },
-                FoldStep {
-                    op: FoldOpKind::Rotate,
-                    params: [20.0, 35.0, 10.0, 0.0],
-                    vec_arg: [0.0; 4],
+                    op: FoldOpKind::Twist,
+                    params: [0.5, 0.3, 0.0, 0.0],
+                    vec_arg: [0.0, 1.0, 0.0, 0.0],
                     enabled: true,
                 },
                 FoldStep {
                     op: FoldOpKind::ScaleTranslate,
-                    params: [1.5, 0.0, 0.0, 0.0],
+                    params: [1.3, 0.0, 0.0, 0.0],
                     vec_arg: [0.0; 4],
                     enabled: true,
                 },
             ],
-            base_primitive: BasePrimitive::Box,
-            primitive_params: [1.0, 1.0, 1.0, 0.15],
-            max_iter: 14,
-            bailout: 8.0,
+            base_primitive: BasePrimitive::Sphere,
+            primitive_params: [1.0, 0.4, 0.0, 0.0],
+            max_iter: 12,
+            bailout: 6.0,
             step_fudge: 0.8,
             orbit_trap_mode: 2,
         }),
@@ -193,6 +187,157 @@ fn wgsl_spiral() -> AiFractalSpec {
     }
 }
 
+fn genome_torus_knot() -> AiFractalSpec {
+    AiFractalSpec {
+        id: "silk-torus-knot".into(),
+        name: "Silk Torus Knot".into(),
+        description: "A twisted torus threaded through a plane fold and soft mirrored loops."
+            .into(),
+        prompt: "Woven silk torus knot floating in mist".into(),
+        mode: AiFractalMode::Genome(FoldStackSpec {
+            steps: vec![
+                FoldStep {
+                    op: FoldOpKind::BoxFold,
+                    params: [1.0, 0.8, 0.5, 0.0],
+                    vec_arg: [0.0; 4],
+                    enabled: true,
+                },
+                FoldStep {
+                    op: FoldOpKind::PlaneFold,
+                    params: [0.2, 0.6, 0.0, 0.0],
+                    vec_arg: [0.0, 1.0, 1.0, 0.0],
+                    enabled: true,
+                },
+                FoldStep {
+                    op: FoldOpKind::Twist,
+                    params: [0.7, 0.5, 0.0, 0.0],
+                    vec_arg: [0.0, 0.0, 1.0, 0.0],
+                    enabled: true,
+                },
+                FoldStep {
+                    op: FoldOpKind::ScaleTranslate,
+                    params: [1.4, 0.0, 0.0, 0.0],
+                    vec_arg: [0.05, 0.0, 0.0, 0.0],
+                    enabled: true,
+                },
+            ],
+            base_primitive: BasePrimitive::Sphere,
+            primitive_params: [1.0, 0.35, 0.0, 0.0],
+            max_iter: 11,
+            bailout: 7.0,
+            step_fudge: 0.55,
+            orbit_trap_mode: 3,
+        }),
+        palette: AiPaletteHint {
+            base_rgb: [0.9, 0.35, 0.55],
+            accent_rgb: [0.55, 0.8, 0.95],
+            glow_rgb: [1.0, 0.92, 0.85],
+            bg_rgb: [0.03, 0.015, 0.04],
+            fog_density: 0.03,
+        },
+        ..AiFractalSpec::default()
+    }
+}
+
+fn genome_octa_flower() -> AiFractalSpec {
+    AiFractalSpec {
+        id: "jade-octa-flower".into(),
+        name: "Jade Octa Flower".into(),
+        description: "Layered folds and twisted petals built on a small jade seed.".into(),
+        prompt: "Faceted jade flower opening in a dark cave".into(),
+        mode: AiFractalMode::Genome(FoldStackSpec {
+            steps: vec![
+                FoldStep {
+                    op: FoldOpKind::BoxFold,
+                    params: [1.0, 0.8, 0.5, 0.0],
+                    vec_arg: [0.0; 4],
+                    enabled: true,
+                },
+                FoldStep {
+                    op: FoldOpKind::PlaneFold,
+                    params: [0.2, 0.6, 0.0, 0.0],
+                    vec_arg: [0.0, 1.0, 1.0, 0.0],
+                    enabled: true,
+                },
+                FoldStep {
+                    op: FoldOpKind::Twist,
+                    params: [0.7, 0.5, 0.0, 0.0],
+                    vec_arg: [0.0, 0.0, 1.0, 0.0],
+                    enabled: true,
+                },
+                FoldStep {
+                    op: FoldOpKind::ScaleTranslate,
+                    params: [1.55, 0.0, 0.0, 0.0],
+                    vec_arg: [-0.05, 0.0, 0.0, 0.0],
+                    enabled: true,
+                },
+            ],
+            base_primitive: BasePrimitive::Sphere,
+            primitive_params: [1.0, 0.5, 0.0, 0.0],
+            max_iter: 12,
+            bailout: 7.0,
+            step_fudge: 0.55,
+            orbit_trap_mode: 0,
+        }),
+        palette: AiPaletteHint {
+            base_rgb: [0.15, 0.75, 0.45],
+            accent_rgb: [0.95, 0.85, 0.35],
+            glow_rgb: [0.85, 1.0, 0.8],
+            bg_rgb: [0.01, 0.035, 0.025],
+            fog_density: 0.035,
+        },
+        ..AiFractalSpec::default()
+    }
+}
+
+fn wgsl_mandelbox() -> AiFractalSpec {
+    AiFractalSpec {
+        id: "copper-mandelbox".into(),
+        name: "Copper Mandelbox".into(),
+        description: "A compact Mandelbox estimator with a cold copper and cyan palette.".into(),
+        prompt: "Copper mandelbox machine in a quiet hall".into(),
+        mode: AiFractalMode::CustomWgsl(WgslDeSpec {
+            wgsl_de: few_shot_wgsl_examples()[1].to_string(),
+            is_2d: false,
+            max_iter: 16,
+            step_fudge: 0.85,
+            sliders: vec![slider(0, "Scale", 1.5, 3.5, 2.4)],
+        }),
+        palette: AiPaletteHint {
+            base_rgb: [0.7, 0.38, 0.22],
+            accent_rgb: [0.3, 0.8, 0.9],
+            glow_rgb: [1.0, 0.9, 0.75],
+            bg_rgb: [0.02, 0.02, 0.03],
+            fog_density: 0.02,
+        },
+        ..AiFractalSpec::default()
+    }
+}
+
+fn wgsl_sierpinski() -> AiFractalSpec {
+    AiFractalSpec {
+        id: "violet-sierpinski".into(),
+        name: "Violet Sierpinski".into(),
+        description: "A folded Sierpinski tetrahedron with deep violet highlights.".into(),
+        prompt: "Violet glass Sierpinski tetrahedron floating in space".into(),
+        mode: AiFractalMode::CustomWgsl(WgslDeSpec {
+            wgsl_de: few_shot_wgsl_examples()[2].to_string(),
+            is_2d: false,
+            max_iter: 16,
+            step_fudge: 0.85,
+            sliders: vec![slider(0, "Fold scale", 1.2, 3.0, 2.0)],
+        }),
+        palette: AiPaletteHint {
+            base_rgb: [0.55, 0.3, 0.95],
+            accent_rgb: [0.95, 0.55, 0.85],
+            glow_rgb: [0.95, 0.9, 1.0],
+            bg_rgb: [0.015, 0.01, 0.04],
+            fog_density: 0.025,
+        },
+        ..AiFractalSpec::default()
+    }
+}
+
 /// Return the sanitized built-in AI gallery worlds.
 pub fn builtin_ai_specs() -> Vec<AiFractalSpec> {
     [
@@ -200,9 +345,23 @@ pub fn builtin_ai_specs() -> Vec<AiFractalSpec> {
         genome_clockwork(),
         wgsl_lantern(),
         wgsl_spiral(),
+        genome_torus_knot(),
+        genome_octa_flower(),
+        wgsl_mandelbox(),
+        wgsl_sierpinski(),
     ]
     .into_iter()
     .map(|mut spec| {
+        spec.model = "built-in".into();
+        spec.tags = match &spec.mode {
+            AiFractalMode::Genome(_) => vec!["AI".into(), "Genome".into(), "3D".into()],
+            AiFractalMode::CustomWgsl(w) if w.is_2d => {
+                vec!["AI".into(), "WGSL".into(), "2D".into()]
+            }
+            AiFractalMode::CustomWgsl(_) => {
+                vec!["AI".into(), "WGSL".into(), "3D".into()]
+            }
+        };
         spec.sanitize();
         spec
     })

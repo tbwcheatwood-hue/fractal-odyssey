@@ -9,6 +9,9 @@ use egui::{Align2, Color32, Id, RichText};
 
 impl FractalOdysseyApp {
     pub(crate) fn ai_modal_ui(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let win_w = (screen.width() - 40.0).clamp(620.0, 800.0);
+        let win_h = (screen.height() - 60.0).clamp(420.0, 640.0);
         let mut open = true;
         let mut run_task = false;
         let mut apply = false;
@@ -21,8 +24,10 @@ impl FractalOdysseyApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([800.0, 640.0])
+            .default_size([win_w, win_h])
             .min_width(620.0)
+            .max_width(win_w)
+            .max_height(win_h)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt("ai_scroll").auto_shrink([false, false]).show(ui, |ui| {

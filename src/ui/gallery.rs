@@ -79,14 +79,40 @@ impl FractalOdysseyApp {
                         dim(ui, "Click a card to enter. Thumbnails are rendered on the GPU and cached locally.");
                     });
                 });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Search").size(12.5).color(C_DIM));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.gallery_search)
+                            .desired_width(240.0)
+                            .hint_text("name, tag, prompt or model"),
+                    );
+                    if !self.gallery_search.trim().is_empty() && ui.small_button("Clear").clicked() {
+                        self.gallery_search.clear();
+                    }
+                });
                 ui.add_space(4.0);
-                let entries: Vec<WorldPreset> = if self.gallery_filter_custom {
+                let query = self.gallery_search.trim().to_ascii_lowercase();
+                let match_query = |w: &WorldPreset| -> bool {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    w.name.to_ascii_lowercase().contains(&query)
+                        || w.blurb.to_ascii_lowercase().contains(&query)
+                        || w.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query))
+                        || w.scene.ai_fractal.as_ref().is_some_and(|s| {
+                            s.prompt.to_ascii_lowercase().contains(&query)
+                                || s.model.to_ascii_lowercase().contains(&query)
+                                || s.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query))
+                        })
+                };
+                let mut entries: Vec<WorldPreset> = if self.gallery_filter_custom {
                     self.project.custom_worlds.iter().rev().cloned().collect()
                 } else {
                     let mut v = self.curated.clone();
                     v.extend(self.project.custom_worlds.iter().cloned());
                     v
                 };
+                entries.retain(match_query);
                 if entries.is_empty() {
                     ui.add_space(20.0);
                     ui.label(RichText::new("Your Gallery is empty.").family(display_font()).size(20.0).color(C_TEXT));

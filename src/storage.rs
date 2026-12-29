@@ -76,6 +76,15 @@ fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True while the automated AI modal screenshot tour runs. During the tour
+/// project saves and AI Lab drafts are disabled, and the tour uses a temporary
+/// data folder and worlds folder.
+pub fn ai_modal_tour_active() -> bool {
+    std::env::var("FRACTAL_ODYSSEY_AI_MODAL_TOUR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Root data folder. Override with FRACTAL_ODYSSEY_HOME for portable installs.
 pub fn data_dir() -> PathBuf {
     if let Ok(p) = std::env::var("FRACTAL_ODYSSEY_HOME") {

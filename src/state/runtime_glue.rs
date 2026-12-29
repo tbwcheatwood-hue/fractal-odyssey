@@ -1,14 +1,16 @@
-//! Runtime glue: capture jobs, thumbnails, AI worker channel, saving, live
-//! renderer uniforms and the eframe update loop.
+//! Runtime glue: saving, renderer stats, thumbnails, AI worker channel,
+//! capture jobs, live renderer uniforms and the eframe update loop.
 
 use crate::ai::{self, AiProvider, AiRequest, AiTask};
 use crate::app::*;
 use crate::export::{self, ExportControl, ExportRequest};
-use crate::gpu::{EffectiveRender, LiveRenderer, PostUniform, ViewportRequest, FLAG_AO, FLAG_REFLECTIONS, FLAG_SOFT_SHADOWS, FLAG_VOLUMETRIC};
+use crate::gpu::{
+    EffectiveRender, LiveRenderer, PostUniform, ViewportRequest, FLAG_AO, FLAG_REFLECTIONS,
+    FLAG_SOFT_SHADOWS, FLAG_VOLUMETRIC,
+};
 use crate::model::*;
 use crate::navigation::NavMode;
 use crate::storage;
-use crate::worlds;
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -26,7 +28,11 @@ impl FractalOdysseyApp {
         self.settings.validate();
         self.project.settings = self.settings.clone();
         self.project.last_world_id = self.active_world_id.clone();
-        self.project.last_scene = Some(self.ambient_base.clone().unwrap_or_else(|| self.scene.clone()));
+        self.project.last_scene = Some(
+            self.ambient_base
+                .clone()
+                .unwrap_or_else(|| self.scene.clone()),
+        );
         if self.recording.is_some() {
             self.project_dirty = true;
             return;
@@ -47,9 +53,23 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn collect_renderer_stats(&mut self, frame: &eframe::Frame, force_cache: bool) {
-        let Some(rs) = frame.wgpu_render_state() else { return };
-        let map = rs.renderer.read();
-        let Some(lr) = map.callback_resources.get::<LiveRenderer>() else { return };
+        let Some(rs) = frame.wgpu_render_state() else {
+            return;
+        };
+        let mut map = rs.renderer.write();
+        let Some(lr) = map.callback_resources.get_mut::<LiveRenderer>() else {
+            return;
+        };
+        // Mirror the validated custom formula into the live renderer. The
+        // pipeline key includes its source hash, so a change resets accumulation.
+        let desired = self
+            .custom_formula
+            .as_ref()
+            .map(|cf| (crate::shaders::hash_source(&cf.source), cf.source.clone()));
+        let desired_hash = desired.as_ref().map(|(h, _)| *h);
+        if lr.custom_formula_hash() != desired_hash {
+            lr.set_custom_formula(desired.map(|(_, src)| src));
+        }
         self.live_samples_now = lr.sample_index;
         self.live_samples_target = lr.sample_count;
         self.live_dispatch_ms = lr.last_dispatch_ms;
@@ -75,12 +95,23 @@ impl FractalOdysseyApp {
     // ------------------------------------------------------------------
     // Thumbnails
     // ------------------------------------------------------------------
-    pub(crate) fn load_thumb_texture(&mut self, ctx: &egui::Context, id: &str, path: &std::path::Path) -> bool {
-        let Ok(img) = image::open(path) else { return false };
+    pub(crate) fn load_thumb_texture(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        path: &std::path::Path,
+    ) -> bool {
+        let Ok(img) = image::open(path) else {
+            return false;
+        };
         let rgba = img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-        let handle = ctx.load_texture(format!("gallery-thumb-{id}"), color, egui::TextureOptions::LINEAR);
+        let handle = ctx.load_texture(
+            format!("gallery-thumb-{id}"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
         self.gallery_tex.insert(id.to_string(), handle);
         self.gallery_failed.remove(id);
         true
@@ -105,7 +136,11 @@ impl FractalOdysseyApp {
             pose: pose.clone(),
             path,
             id: id.to_string(),
-            time: if scene.animation.auto_animate { 1.5 } else { 0.0 },
+            time: if scene.animation.auto_animate {
+                1.5
+            } else {
+                0.0
+            },
         };
         if let Some(worker) = &self.thumb_worker {
             match worker.tx.send(req) {
@@ -120,8 +155,17 @@ impl FractalOdysseyApp {
     }
 
     /// Load a cached/bundled thumbnail, or queue one render if it is missing.
-    pub(crate) fn ensure_thumbnail(&mut self, ctx: &egui::Context, id: &str, scene: &ScenePreset, pose: &CameraPose) {
-        if self.gallery_tex.contains_key(id) || self.gallery_failed.contains(id) || self.thumb_requested.contains(id) {
+    pub(crate) fn ensure_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        scene: &ScenePreset,
+        pose: &CameraPose,
+    ) {
+        if self.gallery_tex.contains_key(id)
+            || self.gallery_failed.contains(id)
+            || self.thumb_requested.contains(id)
+        {
             return;
         }
         if let Some(path) = storage::find_thumbnail(id) {
@@ -155,13 +199,54 @@ impl FractalOdysseyApp {
             return;
         }
         self.ai_pending = AiWorkerKind::Models;
-        self.ai_models_status = format!("Contacting {} at {}...", self.ai_provider.name(), self.ai_base);
+        self.ai_models_status = format!(
+            "Contacting {} at {}...",
+            self.ai_provider.name(),
+            self.ai_base
+        );
         let tx = self.ai_tx.clone();
         let provider = self.ai_provider;
         let base = self.ai_base.clone();
+        let key = self.ai_api_key.clone();
+        let timeout = ai::clamp_timeout_s(self.ai_timeout_s).min(30);
         std::thread::spawn(move || {
-            let result = ai::fetch_models(provider, &base);
+            let result = ai::fetch_models_with_config(provider, &base, &key, timeout);
             let _ = tx.send(AiResult::Models(result));
+        });
+    }
+
+    /// Send the current request to the AI worker thread. `vision_png` is the
+    /// downscaled viewport image when VLM mode is active.
+    fn ai_spawn_proposal(&mut self, vision_png: Option<Vec<u8>>) {
+        self.ai_busy = true;
+        self.ai_pending = AiWorkerKind::Proposal;
+        self.ai_error = None;
+        self.ai_proposal = None;
+        let has_vision = vision_png.is_some();
+        self.ai_status = format!(
+            "{} is thinking… ({}{})",
+            self.ai_provider.name(),
+            self.ai_task.label(),
+            if has_vision {
+                ", with viewport image"
+            } else {
+                ""
+            }
+        );
+        let tx = self.ai_tx.clone();
+        let req = AiRequest {
+            provider: self.ai_provider,
+            base_url: self.ai_base.clone(),
+            model: self.ai_model.trim().to_string(),
+            task: self.ai_task,
+            scene: self.scene.clone(),
+            api_key: self.ai_api_key.clone(),
+            timeout_s: ai::clamp_timeout_s(self.ai_timeout_s),
+            vision_png,
+        };
+        std::thread::spawn(move || {
+            let result = ai::request_proposal(&req);
+            let _ = tx.send(AiResult::Proposal(result));
         });
     }
 
@@ -173,32 +258,30 @@ impl FractalOdysseyApp {
             self.ai_error = Some("Enter a model name (or refresh the model list).".into());
             return;
         }
-        self.ai_busy = true;
-        self.ai_pending = AiWorkerKind::Proposal;
         self.ai_error = None;
         self.ai_proposal = None;
-        self.ai_status = format!("{} is thinking… ({})", self.ai_provider.name(), self.ai_task.label());
-        let tx = self.ai_tx.clone();
-        let req = AiRequest {
-            provider: self.ai_provider,
-            base_url: self.ai_base.clone(),
-            model: self.ai_model.trim().to_string(),
-            task: self.ai_task,
-            scene: self.scene.clone(),
-        };
-        std::thread::spawn(move || {
-            let result = ai::request_proposal(&req);
-            let _ = tx.send(AiResult::Proposal(result));
-        });
+        if self.ai_vlm && !matches!(self.ai_task, AiTask::Explain | AiTask::Journey) {
+            // Ask the UI loop for a real viewport screenshot; the request starts
+            // when the screenshot event arrives (see poll_screenshot).
+            self.ai_busy = true;
+            self.ai_pending = AiWorkerKind::Proposal;
+            self.ai_vision_requested = true;
+            self.ai_vision_waiting = false;
+            self.ai_vision_frames = 0;
+            self.ai_status = "Capturing a viewport image for VLM feedback…".into();
+            return;
+        }
+        self.ai_spawn_proposal(None);
     }
 
     pub(crate) fn ai_apply_proposal(&mut self, ctx: &egui::Context) {
-        let Some(prop) = self.ai_proposal.clone() else { return };
+        let Some(prop) = self.ai_proposal.clone() else {
+            return;
+        };
         if prop.task == AiTask::Explain {
             return;
         }
         let snapshot = (self.scene.clone(), self.base_iterations);
-        self.record_before_action();
         match prop.task {
             AiTask::Journey => {
                 let Some(keys) = prop.keys.clone() else {
@@ -209,18 +292,28 @@ impl FractalOdysseyApp {
                     self.ai_error = Some("The proposal needs at least two keyframes.".into());
                     return;
                 }
+                self.record_before_action();
                 if self.ambient_active {
                     self.toggle_ambient(ctx);
                 }
                 self.timeline.keys = keys;
-                self.timeline.duration = self.timeline.keys.last().map(|k| k.t).unwrap_or(20.0).max(1.0);
+                self.timeline.duration = self
+                    .timeline
+                    .keys
+                    .last()
+                    .map(|k| k.t)
+                    .unwrap_or(20.0)
+                    .max(1.0);
                 self.timeline.looped = false;
                 self.timeline.speed = 1.0;
                 self.timeline.time = 0.0;
                 self.timeline.selected = None;
                 self.timeline.manual_edit = false;
                 self.timeline.playing = false;
-                self.timeline.name = format!("AI journey — {}", prop.summary.chars().take(44).collect::<String>());
+                self.timeline.name = format!(
+                    "AI journey — {}",
+                    prop.summary.chars().take(44).collect::<String>()
+                );
                 self.timeline.journey_id = None;
                 self.timeline.scene_base = self.scene.clone();
                 self.enter_mode(ctx, NavMode::Cinematic);
@@ -230,70 +323,48 @@ impl FractalOdysseyApp {
                 self.after_action();
                 self.modal = Modal::None;
                 self.toast("AI journey applied and playing. Use Undo (Ctrl+Z) to remove it.");
-                return;
             }
             _ => {
-                if let Some(pal) = prop.palette {
-                    self.scene.palette = pal;
-                    self.scene.palette_name = "AI Director".into();
-                    self.scene.palette_offset = 0.0;
+                // All non-journey proposals arrive as one validated ScenePreset.
+                // Apply it atomically through the command bus so there is one
+                // history entry and no partial mutation on failure.
+                let Some(mut patched) = prop.scene_patch.clone() else {
+                    self.ai_error =
+                        Some("The proposal contains no scene changes. Nothing was applied.".into());
+                    return;
+                };
+                let fixes = patched.validate();
+                let fractal_changed =
+                    prop.fractal.is_some() || (patched.fractal != self.scene.fractal);
+                if fractal_changed {
+                    self.base_iterations = patched.fractal.iterations;
                 }
-                if let Some(mat) = prop.material {
-                    self.scene.material = mat;
-                }
-                if let Some(mut light) = prop.lighting {
-                    light.validate();
-                    self.scene.lighting = light;
-                }
-                if let Some(mut fractal) = prop.fractal {
-                    let mut keep = self.scene.fractal.clone();
-                    // Keep structure-defining fields if the model omitted them
-                    // (serde defaults); only apply values that pass validation.
-                    keep.power = fractal.power;
-                    keep.scale = fractal.scale;
-                    keep.fold = fractal.fold;
-                    keep.bailout = fractal.bailout;
-                    keep.offset = fractal.offset;
-                    keep.rotation = fractal.rotation;
-                    keep.twist = fractal.twist;
-                    keep.symmetry = fractal.symmetry;
-                    keep.repeat = fractal.repeat;
-                    keep.blend = fractal.blend;
-                    keep.de_scale = fractal.de_scale;
-                    if fractal.iterations > 0 {
-                        keep.iterations = fractal.iterations;
-                    }
-                    fractal = keep;
-                    fractal.validate(self.scene.formula);
-                    self.base_iterations = fractal.iterations;
-                    self.scene.fractal = fractal;
-                    worlds::apply_quality(&mut self.scene, self.settings.quality, self.base_iterations);
-                }
-                if let Some(name) = prop.name.clone() {
-                    self.scene.name = name;
-                }
-                if let Some(desc) = prop.description.clone() {
-                    self.scene.description = desc;
-                }
-                if let Some(mut cam) = prop.camera.clone() {
-                    cam.sanitize();
-                    self.scene.camera = cam;
-                    if !self.is_2d() {
-                        self.precision.reset(&self.scene.camera);
-                    }
-                }
-                self.scene.validate();
                 self.ai_undo = Some(snapshot);
                 self.ai_last_note = prop.summary.clone();
+                self.dispatch(
+                    ctx,
+                    crate::commands::AppCommand::ApplyScenePatch {
+                        summary: prop.summary.clone(),
+                        scene: Box::new(patched),
+                    },
+                );
                 self.timeline.scene_base = self.scene.clone();
-                self.after_action();
+                if !self.is_2d() {
+                    self.precision.reset(&self.scene.camera);
+                }
                 self.modal = Modal::None;
-                self.toast(format!("AI director applied: {}. Undo with Ctrl+Z.", prop.summary));
+                if !fixes.is_empty() {
+                    self.ai_last_note = format!("{} (clamped to safe ranges)", prop.summary);
+                }
+                let _ = &self.ai_last_note;
             }
         }
     }
 
     pub(crate) fn ai_undo_last(&mut self) {
+        self.ai_vision_requested = false;
+        self.ai_vision_waiting = false;
+        self.ai_vision_frames = 0;
         let Some((scene, base)) = self.ai_undo.take() else {
             self.toast("No AI change to undo.");
             return;
@@ -318,7 +389,12 @@ impl FractalOdysseyApp {
     // Capture jobs
     // ------------------------------------------------------------------
     pub(crate) fn start_export(&mut self, ctx: &egui::Context) {
-        if self.active_export.as_ref().map(|j| j.handle.is_some()).unwrap_or(false) {
+        if self
+            .active_export
+            .as_ref()
+            .map(|j| j.handle.is_some())
+            .unwrap_or(false)
+        {
             self.toast("An export is already running. Pause, cancel or wait for it to finish.");
             return;
         }
@@ -354,12 +430,19 @@ impl FractalOdysseyApp {
                     out_path.set_extension("png");
                 }
                 if out_path.is_dir() {
-                    self.toast("The still output path is a directory. Use a file name ending in .png.");
+                    self.toast(
+                        "The still output path is a directory. Use a file name ending in .png.",
+                    );
                     return;
                 }
-                let eff = EffectiveRender::from_scene(&self.scene, self.settings.remove_flashes, false);
+                let eff =
+                    EffectiveRender::from_scene(&self.scene, self.settings.remove_flashes, false);
                 let pose = self.scene.camera.clone();
-                let time = if self.scene.animation.auto_animate { self.anim_time } else { 0.0 };
+                let time = if self.scene.animation.auto_animate {
+                    self.anim_time
+                } else {
+                    0.0
+                };
                 ExportRequest::Still {
                     scene: self.scene.clone(),
                     effective: eff,
@@ -439,9 +522,16 @@ impl FractalOdysseyApp {
         self.settings.capture_duration = duration;
         self.project_dirty = true;
         let label = match self.capture_kind {
-            CaptureKind::Still => format!("Still {}×{} · {samples} samples · SSAA {ss}", width, height),
-            CaptureKind::Video => format!("Video {}×{} · {fps} fps · {duration:.1}s · {samples} samples", width, height),
-            CaptureKind::Frames => format!("Frames {}×{} · {fps} fps · {duration:.1}s", width, height),
+            CaptureKind::Still => {
+                format!("Still {}×{} · {samples} samples · SSAA {ss}", width, height)
+            }
+            CaptureKind::Video => format!(
+                "Video {}×{} · {fps} fps · {duration:.1}s · {samples} samples",
+                width, height
+            ),
+            CaptureKind::Frames => {
+                format!("Frames {}×{} · {fps} fps · {duration:.1}s", width, height)
+            }
         };
         self.last_export_note = String::new();
         let dev_index = self.settings.export_device;
@@ -461,13 +551,22 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn poll_active_export(&mut self) {
-        let mut finalize: Option<(Result<PathBuf, String>, bool, CaptureKind, String, PathBuf)> = None;
+        type Finalize = (Result<PathBuf, String>, bool, CaptureKind, String, PathBuf);
+        let mut finalize: Option<Finalize> = None;
         if let Some(job) = self.active_export.as_mut() {
             let snap = job.control.snapshot();
             if job.handle.is_some() && snap.done {
                 if let Some(handle) = job.handle.take() {
-                    let result = handle.join().unwrap_or_else(|_| Err("The export worker stopped unexpectedly.".into()));
-                    finalize = Some((result, job.notified, job.kind, job.label.clone(), job.path.clone()));
+                    let result = handle
+                        .join()
+                        .unwrap_or_else(|_| Err("The export worker stopped unexpectedly.".into()));
+                    finalize = Some((
+                        result,
+                        job.notified,
+                        job.kind,
+                        job.label.clone(),
+                        job.path.clone(),
+                    ));
                     job.notified = true;
                 }
             }
@@ -476,18 +575,32 @@ impl FractalOdysseyApp {
             if already_notified {
                 return;
             }
-            let snap = self.active_export.as_ref().map(|j| j.control.snapshot()).unwrap_or_default();
+            let snap = self
+                .active_export
+                .as_ref()
+                .map(|j| j.control.snapshot())
+                .unwrap_or_default();
             match result {
                 Ok(out) => {
                     let size = if out.is_file() {
                         std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0)
                     } else {
                         std::fs::read_dir(&out)
-                            .map(|rd| rd.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+                            .map(|rd| {
+                                rd.filter_map(|e| e.ok())
+                                    .filter_map(|e| e.metadata().ok())
+                                    .map(|m| m.len())
+                                    .sum()
+                            })
                             .unwrap_or(0)
                     };
                     let sz = human_size(size);
-                    let msg = format!("Export complete: {} ({}) in {:.1}s", out.display(), sz, snap.elapsed_s());
+                    let msg = format!(
+                        "Export complete: {} ({}) in {:.1}s",
+                        out.display(),
+                        sz,
+                        snap.elapsed_s()
+                    );
                     self.last_export_note = msg.clone();
                     self.toast(msg);
                     self.project_dirty = true;
@@ -549,7 +662,9 @@ impl FractalOdysseyApp {
                     match res {
                         Ok(list) => {
                             self.ai_models_status = format!("{} model(s) available.", list.len());
-                            if !list.iter().any(|m| m == &self.ai_model) || self.ai_model == AiProvider::LmStudio.default_model() {
+                            if !list.iter().any(|m| m == &self.ai_model)
+                                || self.ai_model == AiProvider::LmStudio.default_model()
+                            {
                                 if let Some(first) = list.first() {
                                     self.ai_model = first.clone();
                                 }
@@ -562,6 +677,9 @@ impl FractalOdysseyApp {
                 AiResult::Proposal(res) => {
                     self.ai_busy = false;
                     self.ai_pending = AiWorkerKind::None;
+                    self.ai_vision_requested = false;
+                    self.ai_vision_waiting = false;
+                    self.ai_vision_frames = 0;
                     match res {
                         Ok(p) => {
                             self.ai_status = format!("Proposal ready: {}", p.summary);
@@ -581,7 +699,11 @@ impl FractalOdysseyApp {
     // ------------------------------------------------------------------
     // Live viewport uniforms
     // ------------------------------------------------------------------
-    pub(crate) fn make_viewport_request(&mut self, view_size_px: [u32; 2], view_origin_px: [u32; 2]) -> ViewportRequest {
+    pub(crate) fn make_viewport_request(
+        &mut self,
+        view_size_px: [u32; 2],
+        view_origin_px: [u32; 2],
+    ) -> ViewportRequest {
         let w = view_size_px[0].max(1);
         let h = view_size_px[1].max(1);
         self.viewport_px = [w, h];
@@ -596,7 +718,11 @@ impl FractalOdysseyApp {
         let base_scale = base_scale.clamp(0.35, 1.0);
         let rw = (((w as f32) * base_scale).round() as u32).clamp(64, 8192);
         let rh = (((h as f32) * base_scale).round() as u32).clamp(64, 8192);
-        let mut effective = EffectiveRender::from_scene(&self.scene, self.settings.remove_flashes, self.settings.ghost_flight);
+        let mut effective = EffectiveRender::from_scene(
+            &self.scene,
+            self.settings.remove_flashes,
+            self.settings.ghost_flight,
+        );
         if adaptive_moving {
             effective = effective.moving_variant(self.adapt_scale);
         }
@@ -625,7 +751,12 @@ impl FractalOdysseyApp {
         let post = PostUniform::build(
             &self.scene,
             &effective,
-            [w as f32, h as f32, view_origin_px[0] as f32, view_origin_px[1] as f32],
+            [
+                w as f32,
+                h as f32,
+                view_origin_px[0] as f32,
+                view_origin_px[1] as f32,
+            ],
             [rw, rh],
             time,
             &self.scene.camera,
@@ -636,7 +767,11 @@ impl FractalOdysseyApp {
         };
         self.last_live = Some((uniforms, post, [rw, rh]));
         self.live_samples_target = target_samples;
-        ViewportRequest { uniforms, post, reset_accum: reset }
+        ViewportRequest {
+            uniforms,
+            post,
+            reset_accum: reset,
+        }
     }
 
     // ------------------------------------------------------------------
@@ -677,7 +812,9 @@ impl FractalOdysseyApp {
                 if self.edit_dirty_since.is_none() {
                     self.edit_dirty_since = Some(now);
                 }
-                if now.duration_since(self.edit_dirty_since.unwrap_or(now)) > Duration::from_millis(650) {
+                if now.duration_since(self.edit_dirty_since.unwrap_or(now))
+                    > Duration::from_millis(650)
+                {
                     self.push_history_now();
                 }
             } else {
@@ -700,14 +837,19 @@ impl FractalOdysseyApp {
         }
 
         // Style changes from accessibility toggles.
-        if self.settings.high_contrast != self.last_high_contrast || self.settings.reduced_motion != self.last_reduced_motion {
+        if self.settings.high_contrast != self.last_high_contrast
+            || self.settings.reduced_motion != self.last_reduced_motion
+        {
             self.last_high_contrast = self.settings.high_contrast;
             self.last_reduced_motion = self.settings.reduced_motion;
             crate::ui::setup_style(ctx, &self.settings);
         }
 
         // Save periodically while something changed.
-        if self.project_dirty && self.last_save.elapsed() > Duration::from_millis(1500) && self.recording.is_none() {
+        if self.project_dirty
+            && self.last_save.elapsed() > Duration::from_millis(1500)
+            && self.recording.is_none()
+        {
             self.save_project_now();
         }
 
@@ -747,7 +889,10 @@ pub(crate) fn human_size(bytes: u64) -> String {
 impl eframe::App for FractalOdysseyApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
-        let real_dt = now.duration_since(self.last_frame).as_secs_f32().max(0.0005);
+        let real_dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .max(0.0005);
         self.last_frame = now;
         let dt = real_dt.clamp(0.001, 0.1);
         let inst_fps = 1.0 / real_dt;
@@ -772,11 +917,19 @@ impl FractalOdysseyApp {
     /// writes a PNG to the exports folder. eframe delivers the image through
     /// the next frame's input events.
     fn poll_screenshot(&mut self, ctx: &egui::Context) {
+        if self.ai_vision_requested && !self.ai_vision_waiting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            self.ai_vision_waiting = true;
+            self.ai_vision_frames = 0;
+            ctx.request_repaint();
+        }
         let shots: Vec<(std::sync::Arc<egui::ColorImage>, Option<String>)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Screenshot { image, user_data, .. } => {
+                    egui::Event::Screenshot {
+                        image, user_data, ..
+                    } => {
                         let path = user_data
                             .data
                             .as_ref()
@@ -788,8 +941,34 @@ impl FractalOdysseyApp {
                 })
                 .collect()
         });
-        let auto_target = std::env::var("FRACTAL_ODYSSEY_AUTOSHOT").ok().filter(|s| !s.trim().is_empty());
+        let auto_target = std::env::var("FRACTAL_ODYSSEY_AUTOSHOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         for (image, user_path) in shots {
+            if self.ai_vision_requested && self.ai_vision_waiting {
+                // This screenshot belongs to the VLM request: consume it and
+                // start the AI worker instead of saving a screenshot file.
+                let [w, h] = image.size;
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for p in &image.pixels {
+                    rgba.extend_from_slice(&p.to_array());
+                }
+                self.ai_vision_requested = false;
+                self.ai_vision_waiting = false;
+                self.ai_vision_frames = 0;
+                match ai::encode_vision_png(&rgba, w as u32, h as u32) {
+                    Ok(png) => self.ai_spawn_proposal(Some(png)),
+                    Err(e) => {
+                        self.ai_busy = false;
+                        self.ai_pending = AiWorkerKind::None;
+                        self.ai_status = "No proposal.".into();
+                        self.ai_error = Some(format!(
+                            "VLM viewport capture failed: {e}. The AI request was not sent."
+                        ));
+                    }
+                }
+                continue;
+            }
             let [w, h] = image.size;
             let mut rgba = Vec::with_capacity(w * h * 4);
             for p in &image.pixels {
@@ -828,17 +1007,39 @@ impl FractalOdysseyApp {
                 Err(e) => self.toast(format!("Could not save screenshot: {e}")),
             }
         }
+        // VLM screenshot timeout: give up cleanly if no Screenshot event arrives
+        // (for example when the window is hidden or the backend cannot capture).
+        if self.ai_vision_requested {
+            self.ai_vision_frames = self.ai_vision_frames.saturating_add(1);
+            if self.ai_vision_waiting && self.ai_vision_frames > 600 {
+                self.ai_vision_requested = false;
+                self.ai_vision_waiting = false;
+                self.ai_vision_frames = 0;
+                self.ai_busy = false;
+                self.ai_pending = AiWorkerKind::None;
+                self.ai_status = "No proposal.".into();
+                self.ai_error = Some(
+                    "VLM viewport capture timed out before the screenshot arrived. Keep the window visible and try again, or turn off vision feedback."
+                        .into(),
+                );
+            } else {
+                ctx.request_repaint();
+            }
+        }
         // Deterministic automated window capture: `--ui-shot FILE` sets this
         // variable. Wait for startup and accumulation, then ask eframe for one
         // framebuffer image and close after saving it.
         if let Some(target) = auto_target {
             use std::sync::atomic::{AtomicU32, Ordering};
             static SHOT_FRAME: AtomicU32 = AtomicU32::new(0);
-            static SHOT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static SHOT_DONE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !SHOT_DONE.load(Ordering::SeqCst) {
                 let f = SHOT_FRAME.fetch_add(1, Ordering::SeqCst) + 1;
                 if f == 150 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
                     ctx.request_repaint();
                 } else if f < 150 {
                     ctx.request_repaint();

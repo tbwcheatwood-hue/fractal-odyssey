@@ -1,4 +1,5 @@
-//! Navigation modes, flight input, timeline and journey recorder.
+//! Playback and camera control: navigation modes, flight input, global keys,
+//! timeline editing and the journey recorder.
 
 use crate::app::*;
 use crate::fractal;
@@ -72,7 +73,9 @@ pub(crate) fn binding_down(input: &egui::InputState, binding: &str) -> bool {
     match binding.trim().to_ascii_lowercase().as_str() {
         "ctrl" | "control" => input.modifiers.ctrl,
         "shift" => input.modifiers.shift,
-        _ => egui_key(binding).map(|k| input.key_down(k)).unwrap_or(false),
+        _ => egui_key(binding)
+            .map(|k| input.key_down(k))
+            .unwrap_or(false),
     }
 }
 
@@ -80,7 +83,9 @@ pub(crate) fn binding_pressed(input: &egui::InputState, binding: &str) -> bool {
     match binding.trim().to_ascii_lowercase().as_str() {
         "ctrl" | "control" => input.modifiers.ctrl,
         "shift" => input.modifiers.shift,
-        _ => egui_key(binding).map(|k| input.key_pressed(k)).unwrap_or(false),
+        _ => egui_key(binding)
+            .map(|k| input.key_pressed(k))
+            .unwrap_or(false),
     }
 }
 
@@ -100,7 +105,14 @@ impl FractalOdysseyApp {
 
     fn flight_input(&self, ctx: &egui::Context) -> FlightIn {
         if !self.input_enabled() {
-            return FlightIn { fwd: 0.0, right: 0.0, up: 0.0, roll: 0.0, boost: false, moved: false };
+            return FlightIn {
+                fwd: 0.0,
+                right: 0.0,
+                up: 0.0,
+                roll: 0.0,
+                boost: false,
+                moved: false,
+            };
         }
         let b = &self.settings.bindings;
         ctx.input(|i| {
@@ -140,7 +152,12 @@ impl FractalOdysseyApp {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let s = self.settings.mouse_sensitivity * if self.settings.reduced_motion { 0.6 } else { 1.0 };
+        let s = self.settings.mouse_sensitivity
+            * if self.settings.reduced_motion {
+                0.6
+            } else {
+                1.0
+            };
         let k = 0.085 * s;
         let inv = if self.settings.invert_y { -1.0 } else { 1.0 };
         let p = &mut self.scene.camera;
@@ -165,7 +182,10 @@ impl FractalOdysseyApp {
         let old = self.mode;
         match new_mode {
             NavMode::FreeFlight | NavMode::PrecisionDive => {
-                if old == NavMode::Cinematic && self.timeline.keys.len() >= 2 && !self.timeline.manual_edit {
+                if old == NavMode::Cinematic
+                    && self.timeline.keys.len() >= 2
+                    && !self.timeline.manual_edit
+                {
                     if let Some(eval) = evaluate_keys(&self.timeline.keys, self.timeline.time) {
                         Self::deapply_eval(&mut self.scene, &eval);
                     }
@@ -186,7 +206,10 @@ impl FractalOdysseyApp {
                 self.velocity = Vec3::ZERO;
                 self.roll_vel = 0.0;
                 if new_mode == NavMode::PrecisionDive {
-                    let d = fractal::local_distance(&self.scene, Vec3::from_array(self.scene.camera.position));
+                    let d = fractal::local_distance(
+                        &self.scene,
+                        Vec3::from_array(self.scene.camera.position),
+                    );
                     self.precision.reset(&self.scene.camera);
                     self.precision.near_surface = d.max(0.0);
                     self.toast("Precision Dive: speed now scales with the local distance. Press R to return to safety.");
@@ -194,7 +217,10 @@ impl FractalOdysseyApp {
                 self.timeline.scene_base = self.scene.clone();
             }
             NavMode::Orbit => {
-                if old == NavMode::Cinematic && self.timeline.keys.len() >= 2 && !self.timeline.manual_edit {
+                if old == NavMode::Cinematic
+                    && self.timeline.keys.len() >= 2
+                    && !self.timeline.manual_edit
+                {
                     if let Some(eval) = evaluate_keys(&self.timeline.keys, self.timeline.time) {
                         Self::deapply_eval(&mut self.scene, &eval);
                     }
@@ -206,9 +232,15 @@ impl FractalOdysseyApp {
                 }
                 self.timeline.playing = false;
                 self.guided_playing = false;
-                let aspect = (self.viewport_px[0] as f32 / self.viewport_px[1].max(1) as f32).max(0.2);
-                let target = navigation::trace_feature(&self.scene.camera, Vec2::new(0.5, 0.5), aspect, &self.scene)
-                    .unwrap_or_else(|| self.orbit_target_default());
+                let aspect =
+                    (self.viewport_px[0] as f32 / self.viewport_px[1].max(1) as f32).max(0.2);
+                let target = navigation::trace_feature(
+                    &self.scene.camera,
+                    Vec2::new(0.5, 0.5),
+                    aspect,
+                    &self.scene,
+                )
+                .unwrap_or_else(|| self.orbit_target_default());
                 self.orbit = OrbitState::from_pose(&self.scene.camera, target);
                 self.velocity = Vec3::ZERO;
                 self.roll_vel = 0.0;
@@ -218,7 +250,10 @@ impl FractalOdysseyApp {
                 self.toast("Orbit: left-drag to circle, right-drag to pan, wheel to zoom, double-click to pick a new target.");
             }
             NavMode::Guided => {
-                if old == NavMode::Cinematic && self.timeline.keys.len() >= 2 && !self.timeline.manual_edit {
+                if old == NavMode::Cinematic
+                    && self.timeline.keys.len() >= 2
+                    && !self.timeline.manual_edit
+                {
                     if let Some(eval) = evaluate_keys(&self.timeline.keys, self.timeline.time) {
                         Self::deapply_eval(&mut self.scene, &eval);
                     }
@@ -233,13 +268,24 @@ impl FractalOdysseyApp {
                     return;
                 }
                 self.guided_keys = keys;
-                self.guided_duration = self.guided_keys.last().map(|k| k.t).unwrap_or(26.0).max(1.0);
-                self.guided_loop = self.find_world(&self.active_world_id).map(|w| w.guided_loop).unwrap_or(true);
+                self.guided_duration = self
+                    .guided_keys
+                    .last()
+                    .map(|k| k.t)
+                    .unwrap_or(26.0)
+                    .max(1.0);
+                self.guided_loop = self
+                    .find_world(&self.active_world_id)
+                    .map(|w| w.guided_loop)
+                    .unwrap_or(true);
                 self.guided_base = self.scene.clone();
                 self.guided_time = 0.0;
                 self.guided_speed = 1.0;
                 self.guided_playing = true;
-                self.guided_name = self.find_world(&self.active_world_id).map(|w| w.name).unwrap_or_else(|| self.scene.name.clone());
+                self.guided_name = self
+                    .find_world(&self.active_world_id)
+                    .map(|w| w.name)
+                    .unwrap_or_else(|| self.scene.name.clone());
                 self.mode = NavMode::Guided;
                 self.velocity = Vec3::ZERO;
                 self.roll_vel = 0.0;
@@ -282,7 +328,13 @@ impl FractalOdysseyApp {
             keys = worlds::auto_guided_path(&self.scene);
         }
         self.timeline.keys = keys;
-        self.timeline.duration = self.timeline.keys.last().map(|k| k.t).unwrap_or(26.0).max(1.0);
+        self.timeline.duration = self
+            .timeline
+            .keys
+            .last()
+            .map(|k| k.t)
+            .unwrap_or(26.0)
+            .max(1.0);
         self.timeline.time = 0.0;
         self.timeline.playing = false;
         self.timeline.manual_edit = false;
@@ -302,14 +354,19 @@ impl FractalOdysseyApp {
             self.timeline.manual_edit = false;
         }
         self.timeline.playing = !self.timeline.playing;
-        if self.timeline.playing && self.timeline.time >= self.timeline.effective_duration() - 0.02 {
+        if self.timeline.playing && self.timeline.time >= self.timeline.effective_duration() - 0.02
+        {
             self.timeline.time = 0.0;
         }
     }
 
     pub(crate) fn timeline_capture_key(&mut self) {
         let t = self.timeline.time.clamp(0.0, 600.0);
-        let existing = self.timeline.keys.iter().position(|k| (k.t - t).abs() < 0.02);
+        let existing = self
+            .timeline
+            .keys
+            .iter()
+            .position(|k| (k.t - t).abs() < 0.02);
         let mut key = CameraKey::from_pose(t, &self.scene.camera);
         key.easing = Easing::Smooth;
         if let Some(i) = existing {
@@ -325,11 +382,21 @@ impl FractalOdysseyApp {
             key.easing = old.easing;
             self.timeline.keys[i] = key;
             self.timeline.selected = Some(i);
-            self.toast(format!("Updated keyframe at {:.2}s from the current camera.", t));
+            self.toast(format!(
+                "Updated keyframe at {:.2}s from the current camera.",
+                t
+            ));
         } else {
             self.timeline.keys.push(key);
-            self.timeline.keys.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-            let idx = self.timeline.keys.iter().position(|k| (k.t - t).abs() < 1e-4).unwrap_or(0);
+            self.timeline
+                .keys
+                .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = self
+                .timeline
+                .keys
+                .iter()
+                .position(|k| (k.t - t).abs() < 1e-4)
+                .unwrap_or(0);
             self.timeline.selected = Some(idx);
             self.timeline.duration = self.timeline.duration.max(t).max(0.1);
             self.toast(format!("Keyframe added at {:.2}s.", t));
@@ -377,7 +444,9 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn timeline_dirty(&mut self) {
-        self.timeline.keys.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        self.timeline
+            .keys
+            .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
         self.timeline.duration = self.timeline.effective_duration();
         self.timeline.playing = false;
         self.project_dirty = true;
@@ -401,7 +470,10 @@ impl FractalOdysseyApp {
         let mut base = self.timeline.scene_base.clone();
         base.palette_offset = 0.0;
         let mut j = Journey {
-            id: format!("journey-{}", short_hash(&format!("{}-{}-{}", name, duration, now_ms()))),
+            id: format!(
+                "journey-{}",
+                short_hash(&format!("{}-{}-{}", name, duration, now_ms()))
+            ),
             name: name.clone(),
             created_ms: now_ms(),
             duration,
@@ -419,11 +491,17 @@ impl FractalOdysseyApp {
         self.timeline_journey_name.clear();
         self.project_dirty = true;
         self.save_project_now();
-        self.toast(format!("Saved journey '{}' ({} keyframes).", name, j.keys.len()));
+        self.toast(format!(
+            "Saved journey '{}' ({} keyframes).",
+            name,
+            j.keys.len()
+        ));
     }
 
     pub(crate) fn load_journey(&mut self, index: usize) {
-        let Some(j) = self.project.journeys.get(index).cloned() else { return };
+        let Some(j) = self.project.journeys.get(index).cloned() else {
+            return;
+        };
         if self.recording.is_some() {
             self.recording = None;
         }
@@ -434,7 +512,7 @@ impl FractalOdysseyApp {
         self.scene = j.scene.clone();
         self.base_iterations = self.scene.fractal.iterations.max(2);
         self.scene.validate();
-        self.active_world_id = if self.find_world(&self.scene.id).is_some() { self.scene.id.clone() } else { self.scene.id.clone() };
+        self.active_world_id = self.scene.id.clone();
         self.mode = NavMode::Cinematic;
         self.timeline.keys = j.keys.clone();
         self.timeline.scene_base = j.scene.clone();
@@ -527,8 +605,15 @@ impl FractalOdysseyApp {
     /// recorded path becomes the working timeline and the app enters Cinematic
     /// mode paused at the first frame. Otherwise the journey is still saved to
     /// the project's Journeys list but the current scene is left alone.
-    pub(crate) fn finish_recording(&mut self, install_on_timeline: bool, ctx: &egui::Context, switch_mode: bool) {
-        let Some(rec) = self.recording.take() else { return };
+    pub(crate) fn finish_recording(
+        &mut self,
+        install_on_timeline: bool,
+        ctx: &egui::Context,
+        switch_mode: bool,
+    ) {
+        let Some(rec) = self.recording.take() else {
+            return;
+        };
         let mut keys = rec.keys;
         if keys.len() == 1 {
             let mut k2 = keys[0].clone();
@@ -538,7 +623,10 @@ impl FractalOdysseyApp {
         let duration = keys.last().map(|k| k.t).unwrap_or(0.1).max(0.1);
         let name = rec.name.clone();
         let mut journey = Journey {
-            id: format!("journey-{}", short_hash(&format!("{}-{}-{}", name, duration, now_ms()))),
+            id: format!(
+                "journey-{}",
+                short_hash(&format!("{}-{}-{}", name, duration, now_ms()))
+            ),
             name: name.clone(),
             created_ms: now_ms(),
             duration,
@@ -580,7 +668,11 @@ impl FractalOdysseyApp {
         }
         self.project_dirty = true;
         self.save_project_now();
-        self.toast(format!("Flight recorded: {} keyframes, {:.1}s. Saved to Journeys.", keys.len(), duration));
+        self.toast(format!(
+            "Flight recorded: {} keyframes, {:.1}s. Saved to Journeys.",
+            keys.len(),
+            duration
+        ));
     }
 
     // ------------------------------------------------------------------
@@ -632,33 +724,45 @@ impl FractalOdysseyApp {
                         self.toast("Manual takeover: Guided Exploration paused. Choose Guided to resume the path.");
                         moving = self.step_free(ctx, dt, false);
                     } else {
-                    if self.guided_playing && !self.guided_keys.is_empty() {
-                        self.guided_time += dt * self.guided_speed * if self.settings.reduced_motion { 0.5 } else { 1.0 };
-                        if self.guided_time >= self.guided_duration {
-                            if self.guided_loop {
-                                self.guided_time = self.guided_time % self.guided_duration.max(0.1);
-                            } else {
-                                self.guided_time = self.guided_duration;
-                                self.guided_playing = false;
+                        if self.guided_playing && !self.guided_keys.is_empty() {
+                            self.guided_time += dt
+                                * self.guided_speed
+                                * if self.settings.reduced_motion {
+                                    0.5
+                                } else {
+                                    1.0
+                                };
+                            if self.guided_time >= self.guided_duration {
+                                if self.guided_loop {
+                                    self.guided_time %= self.guided_duration.max(0.1);
+                                } else {
+                                    self.guided_time = self.guided_duration;
+                                    self.guided_playing = false;
+                                }
                             }
+                            moving = true;
                         }
-                        moving = true;
-                    }
-                    if let Some(eval) = evaluate_keys(&self.guided_keys, self.guided_time) {
-                        let mut s = self.guided_base.clone();
-                        apply_evaluated(&mut s, &eval);
-                        self.scene = s;
-                    }
+                        if let Some(eval) = evaluate_keys(&self.guided_keys, self.guided_time) {
+                            let mut s = self.guided_base.clone();
+                            apply_evaluated(&mut s, &eval);
+                            self.scene = s;
+                        }
                     }
                 }
                 NavMode::Cinematic => {
                     if !self.timeline.keys.is_empty() && !self.timeline.manual_edit {
                         if self.timeline.playing {
                             let dur = self.timeline.effective_duration();
-                            self.timeline.time += dt * self.timeline.speed * if self.settings.reduced_motion { 0.5 } else { 1.0 };
+                            self.timeline.time += dt
+                                * self.timeline.speed
+                                * if self.settings.reduced_motion {
+                                    0.5
+                                } else {
+                                    1.0
+                                };
                             if self.timeline.time >= dur {
                                 if self.timeline.looped {
-                                    self.timeline.time = self.timeline.time % dur;
+                                    self.timeline.time %= dur;
                                 } else {
                                     self.timeline.time = dur;
                                     self.timeline.playing = false;
@@ -703,7 +807,11 @@ impl FractalOdysseyApp {
                     let mut k = CameraKey::from_pose(t, &self.scene.camera);
                     k.power_delta = self.scene.fractal.power - base.fractal.power;
                     k.fold_delta = self.scene.fractal.fold - base.fractal.fold;
-                    k.scale_delta = if base.fractal.scale.abs() > 1e-4 { self.scene.fractal.scale / base.fractal.scale - 1.0 } else { 0.0 };
+                    k.scale_delta = if base.fractal.scale.abs() > 1e-4 {
+                        self.scene.fractal.scale / base.fractal.scale - 1.0
+                    } else {
+                        0.0
+                    };
                     k.fog_delta = if base.lighting.fog_density.abs() > 1e-4 {
                         self.scene.lighting.fog_density / base.lighting.fog_density - 1.0
                     } else {
@@ -711,7 +819,10 @@ impl FractalOdysseyApp {
                     };
                     k.exposure_delta = self.scene.lighting.exposure - base.lighting.exposure;
                     k.palette_delta = 0.0;
-                    k.light_azimuth_delta = wrap_deg(self.scene.lighting.key_azimuth - base.lighting.key_azimuth, 0.0);
+                    k.light_azimuth_delta = wrap_deg(
+                        self.scene.lighting.key_azimuth - base.lighting.key_azimuth,
+                        0.0,
+                    );
                     k.easing = Easing::Linear;
                     k.sanitize();
                     rec.keys.push(k);
@@ -721,7 +832,12 @@ impl FractalOdysseyApp {
         }
 
         // Animation clock (auto-animated worlds, exports).
-        self.anim_time += dt * if self.settings.reduced_motion { 0.4 } else { 1.0 };
+        self.anim_time += dt
+            * if self.settings.reduced_motion {
+                0.4
+            } else {
+                1.0
+            };
 
         // 2D deep-zoom precision warning.
         if self.is_2d() {
@@ -729,7 +845,13 @@ impl FractalOdysseyApp {
                 self.precision.warning = Some(
                     "Deep zoom is nearing the float32 precision limit. Press R to reset the 2D view.".into(),
                 );
-            } else if self.precision.warning.as_deref().map(|w| w.contains("float32")).unwrap_or(false) {
+            } else if self
+                .precision
+                .warning
+                .as_deref()
+                .map(|w| w.contains("float32"))
+                .unwrap_or(false)
+            {
                 self.precision.warning = None;
             }
         }
@@ -741,7 +863,9 @@ impl FractalOdysseyApp {
 
         // Dynamic resolution: adapt the live scale to measured frame time while moving.
         let now = Instant::now();
-        if self.moving_now && now.duration_since(self.adapt_checked) > std::time::Duration::from_millis(600) {
+        if self.moving_now
+            && now.duration_since(self.adapt_checked) > std::time::Duration::from_millis(600)
+        {
             self.adapt_checked = now;
             if self.frame_ms_smooth > 34.0 {
                 self.adapt_scale = (self.adapt_scale - 0.07).max(0.55);
@@ -757,7 +881,7 @@ impl FractalOdysseyApp {
     fn step_2d_keys(&mut self, ctx: &egui::Context, dt: f32) -> bool {
         let inp = self.flight_input(ctx);
         let fast = if inp.boost { 2.5 } else { 1.0 } * self.settings.base_speed / 1.2;
-        let span = 3.2 / (self.scene.fractal.zoom_2d.clamp(-2.0, 16.0).exp2());
+        let span = 3.2 / (self.scene.fractal.zoom_2d.clamp(-2.0, 32.0).exp2());
         let mut changed = false;
         let dx = inp.right * span * 0.65 * fast * dt;
         let dy = inp.fwd * span * 0.65 * fast * dt;
@@ -769,10 +893,13 @@ impl FractalOdysseyApp {
         }
         let zoom_axis = inp.up;
         if zoom_axis != 0.0 {
-            self.scene.fractal.zoom_2d = (self.scene.fractal.zoom_2d + zoom_axis * 1.8 * fast * dt).clamp(-2.0, 16.0);
+            self.scene.fractal.zoom_2d =
+                (self.scene.fractal.zoom_2d + zoom_axis * 1.8 * fast * dt).clamp(-2.0, 32.0);
             changed = true;
         }
-        let _ = self.precision.update(&self.scene.camera, 1.0, self.settings.base_speed);
+        let _ = self
+            .precision
+            .update(&self.scene.camera, 1.0, self.settings.base_speed);
         changed
     }
 
@@ -784,7 +911,12 @@ impl FractalOdysseyApp {
             return false;
         }
         let (eye, right, _up, fwd, _) = navigation::camera_basis(&pose);
-        let mut speed = self.settings.base_speed * if inp.boost { self.settings.boost_multiplier } else { 1.0 };
+        let mut speed = self.settings.base_speed
+            * if inp.boost {
+                self.settings.boost_multiplier
+            } else {
+                1.0
+            };
         if self.settings.reduced_motion {
             speed *= 0.55;
         }
@@ -801,7 +933,13 @@ impl FractalOdysseyApp {
         if self.velocity.length_squared() < 1.0e-6 && dir.length_squared() == 0.0 {
             self.velocity = Vec3::ZERO;
         }
-        let roll_target = inp.roll * 68.0 * if self.settings.reduced_motion { 0.4 } else { 1.0 };
+        let roll_target = inp.roll
+            * 68.0
+            * if self.settings.reduced_motion {
+                0.4
+            } else {
+                1.0
+            };
         self.roll_vel += (roll_target - self.roll_vel) * k;
         pose.roll_deg = wrap_deg(pose.roll_deg + self.roll_vel * dt, pose.roll_deg);
 
@@ -850,9 +988,15 @@ impl FractalOdysseyApp {
             }
         }
         if !pose.position.iter().all(|v| v.is_finite()) {
-            pose.position = self.precision.last_safe_pose.as_ref().map(|p| p.position).unwrap_or([0.0, 0.4, 4.2]);
+            pose.position = self
+                .precision
+                .last_safe_pose
+                .as_ref()
+                .map(|p| p.position)
+                .unwrap_or([0.0, 0.4, 4.2]);
             self.velocity = Vec3::ZERO;
-            self.precision.warning = Some("Camera position became invalid. Press R to return to safety.".into());
+            self.precision.warning =
+                Some("Camera position became invalid. Press R to return to safety.".into());
         }
         pose.sanitize();
         self.scene.camera = pose;
@@ -916,10 +1060,15 @@ impl FractalOdysseyApp {
             return;
         }
         if self.ambient_active {
-            let (space, p_key) = ctx.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::P)));
+            let (space, p_key) =
+                ctx.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::P)));
             if space {
                 self.ambient_paused = !self.ambient_paused;
-                self.toast(if self.ambient_paused { "Ambient drift paused." } else { "Ambient drift resumed." });
+                self.toast(if self.ambient_paused {
+                    "Ambient drift paused."
+                } else {
+                    "Ambient drift resumed."
+                });
             }
             if p_key {
                 self.toggle_ambient(ctx);
@@ -940,7 +1089,9 @@ impl FractalOdysseyApp {
                 self.set_pointer_lock(ctx, false);
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F2)) && (self.pointer_locked || self.can_capture_mouse()) {
+        if ctx.input(|i| i.key_pressed(egui::Key::F2))
+            && (self.pointer_locked || self.can_capture_mouse())
+        {
             let lock = !self.pointer_locked;
             self.set_pointer_lock(ctx, lock);
         }
@@ -950,7 +1101,15 @@ impl FractalOdysseyApp {
         self.handle_command_keys(ctx, ctrl, shift, z, y, enter);
     }
 
-    fn handle_command_keys(&mut self, ctx: &egui::Context, ctrl: bool, shift: bool, z: bool, y: bool, enter: bool) {
+    fn handle_command_keys(
+        &mut self,
+        ctx: &egui::Context,
+        ctrl: bool,
+        shift: bool,
+        z: bool,
+        y: bool,
+        enter: bool,
+    ) {
         if ctrl && z && !shift {
             self.undo();
         } else if ctrl && (z && shift || y) {
@@ -981,7 +1140,7 @@ impl FractalOdysseyApp {
         if enter && self.recording.is_none() && self.modal == Modal::None {
             if self.mode == NavMode::Guided {
                 self.guided_playing = !self.guided_playing;
-            } else if self.mode == NavMode::Cinematic && self.timeline.manual_edit == false {
+            } else if self.mode == NavMode::Cinematic && !self.timeline.manual_edit {
                 self.timeline_play_pause();
             }
         }

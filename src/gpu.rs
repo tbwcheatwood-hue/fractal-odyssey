@@ -1,12 +1,55 @@
 //! GPU data contracts, uniform packing, live rendering callback resources,
 //! and the offline tiled renderer used by still and video exports.
 
-use crate::model::{CameraPose, ScenePreset};
+use crate::model::{CameraPose, FormulaId, QualityPreset, ScenePreset};
 use crate::navigation::camera_basis;
+use crate::pipeline_contract::{PipelineEntry, PipelineKey, HDR_FORMAT};
 use bytemuck::{Pod, Zeroable};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const SHADER_SRC: &str = include_str!("shader.wgsl");
+/// Full combined shader (all built-in formulas plus the post pass). Kept as a
+/// `&'static str` so `export.rs` and the fallback live pipeline can compile it
+/// unchanged; the live renderer composes lean per-formula shaders instead.
+pub const SHADER_SRC: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/bulb.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/box.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/menger.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/sierpinski.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/kifs.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/apollonian.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/organic.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/hybrid.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_3d/field_full.wgsl"),
+    "\n",
+    include_str!("shaders/lighting.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_2d/common2d.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_2d/mandelbrot.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_2d/julia.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_2d/burning_ship.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_2d/newton.wgsl"),
+    "\n",
+    include_str!("shaders/fractals_2d/full.wgsl"),
+    "\n",
+    include_str!("shaders/entry_full.wgsl"),
+    "\n",
+    include_str!("shaders/post.wgsl"),
+);
 
 pub const FLAG_REFLECTIONS: u32 = 1;
 pub const FLAG_SOFT_SHADOWS: u32 = 2;
@@ -236,14 +279,44 @@ impl GpuUniforms {
             fill_col: [l.fill_color[0], l.fill_color[1], l.fill_color[2], 1.0],
             rim_dir: [rd[0], rd[1], rd[2], l.rim_intensity],
             rim_col: [l.rim_color[0], l.rim_color[1], l.rim_color[2], 1.0],
-            point_pos: [l.point_pos[0], l.point_pos[1], l.point_pos[2], l.point_radius],
-            point_col: [l.point_color[0], l.point_color[1], l.point_color[2], l.point_intensity],
-            ambient: [l.ambient_color[0], l.ambient_color[1], l.ambient_color[2], l.ambient_intensity],
-            fog_col: [l.fog_color[0], l.fog_color[1], l.fog_color[2], l.fog_density],
+            point_pos: [
+                l.point_pos[0],
+                l.point_pos[1],
+                l.point_pos[2],
+                l.point_radius,
+            ],
+            point_col: [
+                l.point_color[0],
+                l.point_color[1],
+                l.point_color[2],
+                l.point_intensity,
+            ],
+            ambient: [
+                l.ambient_color[0],
+                l.ambient_color[1],
+                l.ambient_color[2],
+                l.ambient_intensity,
+            ],
+            fog_col: [
+                l.fog_color[0],
+                l.fog_color[1],
+                l.fog_color[2],
+                l.fog_density,
+            ],
             fog_params: [l.fog_height, l.fog_falloff, l.volumetric_strength, 0.0],
             post0: [l.exposure, l.saturation, l.contrast, l.vignette],
-            post1: [l.ao_strength, l.shadow_softness, l.bloom_threshold, bloom_strength],
-            post2: [l.reflection_strength, effective.flash_limit, l.film_grain, 0.0],
+            post1: [
+                l.ao_strength,
+                l.shadow_softness,
+                l.bloom_threshold,
+                bloom_strength,
+            ],
+            post2: [
+                l.reflection_strength,
+                effective.flash_limit,
+                l.film_grain,
+                0.0,
+            ],
             render0: [
                 sample_index as f32,
                 sample_count.max(1) as f32,
@@ -256,7 +329,12 @@ impl GpuUniforms {
                 effective.epsilon,
                 effective.step_factor,
             ],
-            render2: [iterations, effective.max_steps, effective.flags, scene.formula.gpu_id()],
+            render2: [
+                iterations,
+                effective.max_steps,
+                effective.flags,
+                scene.formula.gpu_id(),
+            ],
             misc: [0.0; 4],
         }
     }
@@ -287,8 +365,18 @@ impl PostUniform {
             view_size,
             tex_size: [tex_size[0] as f32, tex_size[1] as f32, 0.0, 0.0],
             post0: [l.exposure, l.saturation, l.contrast, l.vignette],
-            post1: [l.ao_strength, l.shadow_softness, l.bloom_threshold, bloom_strength],
-            post2: [l.reflection_strength, effective.flash_limit, l.film_grain, 0.0],
+            post1: [
+                l.ao_strength,
+                l.shadow_softness,
+                l.bloom_threshold,
+                bloom_strength,
+            ],
+            post2: [
+                l.reflection_strength,
+                effective.flash_limit,
+                l.film_grain,
+                0.0,
+            ],
             time_flags: [time, effective.flags as f32, 0.0, 0.0],
             dof: [pose.focus_distance.max(0.05), aperture, 14.0, 0.0],
         }
@@ -322,6 +410,7 @@ pub struct LiveRenderer {
     compute_pipeline: wgpu::ComputePipeline,
     blit_pipeline: wgpu::RenderPipeline,
     compute_layout: wgpu::BindGroupLayout,
+    compute_pl: wgpu::PipelineLayout,
     blit_layout: wgpu::BindGroupLayout,
     compute_uniform: wgpu::Buffer,
     post_uniform: wgpu::Buffer,
@@ -331,6 +420,13 @@ pub struct LiveRenderer {
     prev_is_one: bool,
     pub last_dispatch_ms: f32,
     pub pipeline_cache: Option<wgpu::PipelineCache>,
+    /// Lean formula-specific compute pipelines, compiled on first use and
+    /// reused while the formula/quality key stays the same.
+    pipelines: HashMap<PipelineKey, wgpu::ComputePipeline>,
+    /// Last key that was selected (for diagnostics/tests).
+    pub active_pipeline_key: Option<PipelineKey>,
+    /// A validated custom formula: (source hash, complete wrapped WGSL).
+    custom_formula: Option<(u64, String)>,
 }
 
 impl LiveRenderer {
@@ -374,7 +470,7 @@ impl LiveRenderer {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: HDR_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -501,6 +597,7 @@ impl LiveRenderer {
             compute_pipeline,
             blit_pipeline,
             compute_layout,
+            compute_pl,
             blit_layout: post_layout,
             compute_uniform,
             post_uniform,
@@ -510,7 +607,106 @@ impl LiveRenderer {
             prev_is_one: false,
             last_dispatch_ms: 0.0,
             pipeline_cache,
+            pipelines: HashMap::new(),
+            active_pipeline_key: None,
+            custom_formula: None,
         }
+    }
+
+    /// Install (or clear) a validated custom formula. `wrapped` is the full
+    /// WGSL module produced by `shaders::wrap_custom_formula`; errors from
+    /// `shaders::validate_wgsl` should be shown before calling this.
+    pub fn set_custom_formula(&mut self, wrapped: Option<String>) {
+        self.custom_formula = wrapped.map(|src| (crate::shaders::hash_source(&src), src));
+    }
+
+    /// True when a custom formula is active for the live pipeline.
+    pub fn has_custom_formula(&self) -> bool {
+        self.custom_formula.is_some()
+    }
+
+    /// Hash of the active custom formula source, if any. Used by the app to
+    /// mirror `SceneDocument.custom_formula` into the live renderer.
+    pub fn custom_formula_hash(&self) -> Option<u64> {
+        self.custom_formula.as_ref().map(|(h, _)| *h)
+    }
+
+    /// Fraction of the current accumulation target already rendered (0..=1).
+    pub fn accumulation_progress(&self) -> f32 {
+        if self.sample_count == 0 {
+            0.0
+        } else {
+            (self.sample_index as f32 / self.sample_count as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    fn key_for_uniforms(&self, u: &GpuUniforms) -> PipelineKey {
+        let id = u.render2[3];
+        let formula = match id {
+            0 => FormulaId::Mandelbulb,
+            1 => FormulaId::Mandelbox,
+            2 => FormulaId::MengerSponge,
+            3 => FormulaId::Sierpinski,
+            4 => FormulaId::Kifs,
+            5 => FormulaId::Julia3D,
+            6 => FormulaId::Apollonian,
+            7 => FormulaId::Hybrid,
+            8 => FormulaId::Organic,
+            9 => FormulaId::Mandelbrot2D,
+            10 => FormulaId::Julia2D,
+            11 => FormulaId::BurningShip2D,
+            12 => FormulaId::Newton2D,
+            _ => FormulaId::Mandelbulb,
+        };
+        let samples_per_pass = if u.render0[1] <= 1.5 { 1 } else { 2 };
+        if let Some((hash, _)) = &self.custom_formula {
+            return PipelineKey::custom(*hash, QualityPreset::Balanced, samples_per_pass);
+        }
+        if formula.is_2d() {
+            PipelineKey::builtin_2d(formula, QualityPreset::Balanced, samples_per_pass)
+        } else {
+            PipelineKey::builtin_3d(formula, QualityPreset::Balanced, samples_per_pass)
+        }
+    }
+
+    /// Compile and cache a compute pipeline for `key` when it is not present.
+    /// The post/blit pipeline is shared by all keys because `post.wgsl` is
+    /// identical across formulas.
+    fn ensure_pipeline(&mut self, key: PipelineKey) {
+        if self.pipelines.contains_key(&key) {
+            return;
+        }
+        let source: String = match key.entry {
+            PipelineEntry::Custom => match (&self.custom_formula, key.custom_hash) {
+                (Some((hash, src)), Some(want)) if *hash == want => src.clone(),
+                _ => {
+                    crate::shaders::compose_3d_wgsl(FormulaId::Mandelbulb, QualityPreset::Balanced)
+                }
+            },
+            PipelineEntry::Fractal2D => {
+                crate::shaders::compose_2d_wgsl(key.formula, QualityPreset::Balanced)
+            }
+            PipelineEntry::Raymarch3D => {
+                crate::shaders::compose_3d_wgsl(key.formula, QualityPreset::Balanced)
+            }
+        };
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fo-lean-pipeline-shader"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("fo-lean-compute-pipeline"),
+                layout: Some(&self.compute_pl),
+                module: &shader,
+                entry_point: Some("cs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: self.pipeline_cache.as_ref(),
+            });
+        self.pipelines.insert(key, pipeline);
     }
 
     fn ensure_targets(&mut self, size: [u32; 2]) {
@@ -530,7 +726,7 @@ impl LiveRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: HDR_FORMAT,
                 usage: wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
@@ -618,8 +814,12 @@ impl LiveRenderer {
             req.uniforms.resolution[1].round().max(1.0) as u32,
         ];
         self.ensure_targets(size);
+        let key = self.key_for_uniforms(&req.uniforms);
+        let pipeline_changed = self.active_pipeline_key != Some(key);
+        self.ensure_pipeline(key);
+        self.active_pipeline_key = Some(key);
         let max_samples = req.uniforms.render0[1].round().max(1.0) as u32;
-        let reset = req.reset_accum || max_samples != self.sample_count;
+        let reset = req.reset_accum || max_samples != self.sample_count || pipeline_changed;
         if reset {
             self.sample_index = 0;
             self.prev_is_one = false;
@@ -630,14 +830,20 @@ impl LiveRenderer {
             let mut u = req.uniforms;
             u.render0[0] = self.sample_index as f32;
             u.render0[1] = max_samples as f32;
-            self.queue.write_buffer(&self.compute_uniform, 0, bytemuck::bytes_of(&u));
+            self.queue
+                .write_buffer(&self.compute_uniform, 0, bytemuck::bytes_of(&u));
             let bg_index = if self.prev_is_one { 1 } else { 0 };
+            let pipeline = self.pipelines.get(&key).unwrap_or(&self.compute_pipeline);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fo-live-compute"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.compute_pipeline);
-            pass.set_bind_group(0, &self.targets.as_ref().unwrap().compute_bgs[bg_index], &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(
+                0,
+                &self.targets.as_ref().unwrap().compute_bgs[bg_index],
+                &[],
+            );
             pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
             drop(pass);
             self.prev_is_one = !self.prev_is_one;
@@ -645,7 +851,8 @@ impl LiveRenderer {
             self.last_dispatch_ms = start.elapsed().as_secs_f32() * 1000.0;
         }
         // Make sure the post uniform is current even on frames without dispatch.
-        self.queue.write_buffer(&self.post_uniform, 0, bytemuck::bytes_of(&req.post));
+        self.queue
+            .write_buffer(&self.post_uniform, 0, bytemuck::bytes_of(&req.post));
         let _ = &self.targets.as_ref().unwrap().textures;
         size
     }
@@ -716,5 +923,29 @@ mod tests {
         // 41 vec4 slots in the shader-side U struct (36 named + array padding is
         // counted by Rust's array field itself), so keep the block compact.
         assert!(std::mem::size_of::<GpuUniforms>() >= 600);
+    }
+
+    #[test]
+    fn full_shader_source_validates_with_naga() {
+        if let Err(d) = crate::shaders::validate_wgsl(SHADER_SRC) {
+            panic!("SHADER_SRC failed naga validation: {d:?}");
+        }
+    }
+
+    #[test]
+    fn pipeline_keys_separate_formulas_entries_and_custom_sources() {
+        let a = PipelineKey::builtin_3d(FormulaId::Mandelbulb, QualityPreset::Balanced, 1);
+        let b = PipelineKey::builtin_3d(FormulaId::Mandelbox, QualityPreset::Balanced, 1);
+        let c = PipelineKey::builtin_2d(FormulaId::Mandelbrot2D, QualityPreset::Balanced, 1);
+        let d = PipelineKey::custom(42, QualityPreset::Balanced, 1);
+        let e = PipelineKey::custom(43, QualityPreset::Balanced, 1);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(d, e);
+        assert_ne!(c, d);
+        assert_eq!(
+            a,
+            PipelineKey::builtin_3d(FormulaId::Mandelbulb, QualityPreset::Balanced, 1)
+        );
     }
 }

@@ -13,20 +13,16 @@
 
 pub mod ai;
 pub mod app;
-mod app_ops;
-mod app_ops2;
-mod app_runtime;
+pub mod commands;
 pub mod export;
 pub mod fractal;
 pub mod gpu;
 pub mod model;
 pub mod navigation;
+pub mod pipeline_contract;
+pub mod shaders;
+pub mod state;
 pub mod storage;
-mod ui;
-mod ui_modals;
-mod ui_modals2;
-mod ui_modals3;
-mod ui_right;
-mod ui_right2;
 mod tour;
+mod ui;
 pub mod worlds;

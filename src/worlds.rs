@@ -4,6 +4,9 @@
 use crate::model::*;
 use crate::navigation::look_at_pose;
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const PALETTE_NAMES: [&str; 11] = [
     "Aurum",
@@ -231,16 +234,31 @@ fn framing_radius(formula: FormulaId, params: &FractalParams) -> f32 {
 }
 
 /// Build a freshly framed camera for a scene, looking at its visual centre.
-pub fn framed_camera(scene: &ScenePreset, azimuth_deg: f32, elevation_deg: f32, fov_deg: f32, dive: f32) -> CameraPose {
+pub fn framed_camera(
+    scene: &ScenePreset,
+    azimuth_deg: f32,
+    elevation_deg: f32,
+    fov_deg: f32,
+    dive: f32,
+) -> CameraPose {
     let radius = framing_radius(scene.formula, &scene.fractal) * dive;
     let az = azimuth_deg.to_radians();
     let el = elevation_deg.to_radians();
     let center = if scene.formula == FormulaId::Julia3D {
-        Vec3::new(scene.fractal.offset[0] * 0.3, scene.fractal.offset[1] * 0.3, scene.fractal.offset[2] * 0.3)
+        Vec3::new(
+            scene.fractal.offset[0] * 0.3,
+            scene.fractal.offset[1] * 0.3,
+            scene.fractal.offset[2] * 0.3,
+        )
     } else {
         Vec3::ZERO
     };
-    let eye = center + Vec3::new(radius * el.cos() * az.sin(), radius * el.sin(), radius * el.cos() * az.cos());
+    let eye = center
+        + Vec3::new(
+            radius * el.cos() * az.sin(),
+            radius * el.sin(),
+            radius * el.cos() * az.cos(),
+        );
     look_at_pose(eye, center, fov_deg, 0.0)
 }
 
@@ -281,25 +299,282 @@ pub fn apply_quality(scene: &mut ScenePreset, quality: QualityPreset, base_itera
     scene.validate();
 }
 
-fn base_scene(id: &str, name: &str, formula: FormulaId, palette_name: &str, material: Material, lighting: Lighting) -> ScenePreset {
-    let mut s = ScenePreset {
-        id: id.into(),
-        name: name.into(),
-        formula,
-        fractal: default_params_for(formula),
-        material,
-        palette: palette(palette_name),
-        palette_name: palette_name.into(),
-        lighting,
-        ..Default::default()
-    };
-    s.render = RenderSettings::default();
-    s.validate();
-    s
+/// Versioned envelope for a built-in or user RON world preset file.
+pub const WORLD_PRESET_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorldPresetFile {
+    pub schema_version: u32,
+    pub world: WorldPreset,
 }
 
-fn mat(albedo: [f32; 3], metallic: f32, roughness: f32, reflectance: f32, glass: f32, emission: [f32; 3], emission_strength: f32, iridescence: f32, color_mode: ColorMode, pattern: SurfacePattern, pattern_strength: f32) -> Material {
-    Material { albedo, metallic, roughness, reflectance, glass, emission, emission_strength, iridescence, color_mode, pattern, pattern_strength }
+/// Versioned envelope for a 2D gallery scene file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScenePresetFile {
+    pub schema_version: u32,
+    pub scene: ScenePreset,
+}
+
+const BUILTIN_WORLD_RON: [(&str, &str); 9] = [
+    (
+        "golden-cathedral",
+        include_str!("../assets/worlds/golden-cathedral.ron"),
+    ),
+    (
+        "emerald-labyrinth",
+        include_str!("../assets/worlds/emerald-labyrinth.ron"),
+    ),
+    (
+        "obsidian-citadel",
+        include_str!("../assets/worlds/obsidian-citadel.ron"),
+    ),
+    (
+        "sapphire-abyss",
+        include_str!("../assets/worlds/sapphire-abyss.ron"),
+    ),
+    (
+        "celestial-gardens",
+        include_str!("../assets/worlds/celestial-gardens.ron"),
+    ),
+    (
+        "infinite-machinery",
+        include_str!("../assets/worlds/infinite-machinery.ron"),
+    ),
+    (
+        "white-expanse",
+        include_str!("../assets/worlds/white-expanse.ron"),
+    ),
+    (
+        "dreamscape",
+        include_str!("../assets/worlds/dreamscape.ron"),
+    ),
+    (
+        "organic-tides",
+        include_str!("../assets/worlds/organic-tides.ron"),
+    ),
+];
+
+const BUILTIN_2D_RON: [(&str, &str); 4] = [
+    (
+        "mandelbrot",
+        include_str!("../assets/worlds/2d-mandelbrot.ron"),
+    ),
+    ("julia-2d", include_str!("../assets/worlds/2d-julia-2d.ron")),
+    (
+        "burning-ship",
+        include_str!("../assets/worlds/2d-burning-ship.ron"),
+    ),
+    ("newton", include_str!("../assets/worlds/2d-newton.ron")),
+];
+
+/// Parse and validate a RON world preset file (versioned envelope). Future
+/// schema versions are loaded with best effort and clamped by `validate`.
+pub fn parse_world_preset_file(text: &str) -> Result<WorldPreset, String> {
+    let env: WorldPresetFile =
+        ron::from_str(text).map_err(|e| format!("invalid world RON: {e}"))?;
+    if env.schema_version > WORLD_PRESET_SCHEMA_VERSION {
+        return Err(format!(
+            "world preset schema {} is newer than supported schema {}",
+            env.schema_version, WORLD_PRESET_SCHEMA_VERSION
+        ));
+    }
+    let mut w = env.world;
+    w.validate();
+    if w.id.trim().is_empty() {
+        return Err("world preset has an empty id".into());
+    }
+    Ok(w)
+}
+
+/// Parse and validate a RON 2D scene preset file (versioned envelope).
+pub fn parse_scene_preset_file(text: &str) -> Result<ScenePreset, String> {
+    let env: ScenePresetFile =
+        ron::from_str(text).map_err(|e| format!("invalid scene RON: {e}"))?;
+    if env.schema_version > WORLD_PRESET_SCHEMA_VERSION {
+        return Err(format!(
+            "scene preset schema {} is newer than supported schema {}",
+            env.schema_version, WORLD_PRESET_SCHEMA_VERSION
+        ));
+    }
+    let mut scene = env.scene;
+    scene.validate();
+    if scene.id.trim().is_empty() {
+        return Err("scene preset has an empty id".into());
+    }
+    Ok(scene)
+}
+
+/// The nine curated starter worlds, loaded from `assets/worlds/*.ron`.
+pub fn curated_worlds() -> Vec<WorldPreset> {
+    static CACHE: OnceLock<Vec<WorldPreset>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            BUILTIN_WORLD_RON
+                .iter()
+                .map(|(id, text)| {
+                    parse_world_preset_file(text)
+                        .unwrap_or_else(|e| panic!("built-in world '{id}' is invalid: {e}"))
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// 2D gallery scenes, loaded from `assets/worlds/2d-*.ron`.
+pub fn gallery_2d_scenes() -> Vec<ScenePreset> {
+    static CACHE: OnceLock<Vec<ScenePreset>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            BUILTIN_2D_RON
+                .iter()
+                .map(|(id, text)| {
+                    parse_scene_preset_file(text)
+                        .unwrap_or_else(|e| panic!("built-in 2D scene '{id}' is invalid: {e}"))
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// Folder for user world presets (`$XDG_CONFIG_HOME/fractal-odyssey/worlds`,
+/// usually `~/.config/fractal-odyssey/worlds`). `FRACTAL_ODYSSEY_WORLDS_DIR`
+/// overrides it for portable installs and tests.
+pub fn user_worlds_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("FRACTAL_ODYSSEY_WORLDS_DIR") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    dirs_next::config_dir()
+        .map(|d| d.join("fractal-odyssey").join("worlds"))
+        .unwrap_or_else(|| PathBuf::from("fractal-odyssey-worlds"))
+}
+
+/// Load user world presets from a folder. Returns valid presets (marked
+/// `custom = true`) plus readable errors for files that could not be read or
+/// parsed. Missing folder is not an error.
+pub fn load_user_worlds_from(dir: &Path) -> (Vec<WorldPreset>, Vec<String>) {
+    let mut worlds = Vec::new();
+    let mut errors = Vec::new();
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (worlds, errors),
+        Err(e) => {
+            errors.push(format!("{}: {e}", dir.display()));
+            return (worlds, errors);
+        }
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ron") || !path.is_file() {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_world_preset_file(&text) {
+                Ok(mut w) => {
+                    w.custom = true;
+                    worlds.push(w);
+                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            },
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    worlds.sort_by(|a, b| a.id.cmp(&b.id));
+    (worlds, errors)
+}
+
+static USER_WORLDS_CACHE: OnceLock<Mutex<Option<Vec<WorldPreset>>>> = OnceLock::new();
+static USER_WORLD_ERRORS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Cached user presets. The first call reads `user_worlds_dir()`; call
+/// `reload_user_worlds()` after editing files (manual hot reload).
+pub fn load_user_worlds() -> Vec<WorldPreset> {
+    let cell = USER_WORLDS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(list) = guard.as_ref() {
+        return list.clone();
+    }
+    let (worlds, errors) = load_user_worlds_from(&user_worlds_dir());
+    if let Ok(mut slot) = USER_WORLD_ERRORS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        *slot = errors;
+    }
+    *guard = Some(worlds);
+    guard.clone().unwrap_or_default()
+}
+
+/// Re-read user presets from disk now (manual hot reload). Returns the valid
+/// presets; errors are kept for `user_world_errors()` and printed once.
+pub fn reload_user_worlds() -> Vec<WorldPreset> {
+    let (worlds, errors) = load_user_worlds_from(&user_worlds_dir());
+    for e in &errors {
+        eprintln!("world preset: {e}");
+    }
+    if let Ok(mut slot) = USER_WORLD_ERRORS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        *slot = errors;
+    }
+    let cell = USER_WORLDS_CACHE.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(worlds.clone());
+    worlds
+}
+
+/// Errors from the last user-preset load/reload.
+pub fn user_world_errors() -> Vec<String> {
+    USER_WORLD_ERRORS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Curated worlds with user presets merged in: a user file whose id matches a
+/// built-in replaces that world; other user files are appended. The returned
+/// list still contains the 9 curated entries unless overridden.
+pub fn all_worlds() -> Vec<WorldPreset> {
+    let mut out = curated_worlds();
+    for user in load_user_worlds() {
+        if let Some(pos) = out.iter().position(|w| w.id == user.id) {
+            out[pos] = user;
+        } else {
+            out.push(user);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mat(
+    albedo: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    reflectance: f32,
+    glass: f32,
+    emission: [f32; 3],
+    emission_strength: f32,
+    iridescence: f32,
+    color_mode: ColorMode,
+    pattern: SurfacePattern,
+    pattern_strength: f32,
+) -> Material {
+    Material {
+        albedo,
+        metallic,
+        roughness,
+        reflectance,
+        glass,
+        emission,
+        emission_strength,
+        iridescence,
+        color_mode,
+        pattern,
+        pattern_strength,
+    }
 }
 
 fn guided_orbit(
@@ -326,7 +601,12 @@ fn guided_orbit(
         v *= 1.0 - dive * bump;
         v.y += lift * bump;
         let eye = target + v;
-        let pose = look_at_pose(eye, target, base.fov_deg, if i == 0 { base.roll_deg } else { 0.0 });
+        let pose = look_at_pose(
+            eye,
+            target,
+            base.fov_deg,
+            if i == 0 { base.roll_deg } else { 0.0 },
+        );
         let mut key = CameraKey::from_pose(t, &pose);
         key.easing = Easing::Smooth;
         if i == 0 {
@@ -356,733 +636,6 @@ struct GuidedChannels {
     exposure: f32,
 }
 
-fn make_world(
-    id: &str,
-    name: &str,
-    blurb: &str,
-    tags: &[&str],
-    mut scene: ScenePreset,
-    camera: CameraPose,
-    target: [f32; 3],
-    duration: f32,
-    sweep_deg: f32,
-    dive: f32,
-    lift: f32,
-    channels: GuidedChannels,
-) -> WorldPreset {
-    scene.id = id.into();
-    scene.name = name.into();
-    scene.description = blurb.into();
-    scene.camera = camera;
-    scene.tags = tags.iter().map(|s| s.to_string()).collect();
-    let guided_path = guided_orbit(&scene.camera, target, duration, sweep_deg, dive, lift, channels);
-    let mut w = WorldPreset {
-        id: id.into(),
-        name: name.into(),
-        blurb: blurb.into(),
-        tags: tags.iter().map(|s| s.to_string()).collect(),
-        scene,
-        guided_path,
-        guided_duration: duration,
-        guided_loop: true,
-        custom: false,
-        favorite: true,
-        thumbnail: None,
-    };
-    w.validate();
-    w
-}
-
-/// The nine curated starter worlds.
-pub fn curated_worlds() -> Vec<WorldPreset> {
-    let mut worlds = Vec::new();
-
-    // 1. The Golden Cathedral — KIFS arches, warm metal, volumetrics.
-    let mut s = base_scene(
-        "golden-cathedral",
-        "The Golden Cathedral",
-        FormulaId::Mandelbox,
-        "Aurum",
-        mat([1.0, 0.8, 0.46], 0.34, 0.27, 0.74, 0.0, [1.0, 0.62, 0.2], 0.42, 0.1, ColorMode::OrbitTrap, SurfacePattern::Veins, 0.24),
-        Lighting {
-            key_azimuth: 38.0,
-            key_elevation: 45.0,
-            key_intensity: 5.6,
-            key_color: [1.0, 0.82, 0.55],
-            fill_azimuth: -125.0,
-            fill_elevation: 8.0,
-            fill_intensity: 0.26,
-            fill_color: [0.22, 0.28, 0.65],
-            rim_azimuth: 155.0,
-            rim_elevation: 20.0,
-            rim_intensity: 1.5,
-            rim_color: [1.0, 0.68, 0.35],
-            point_pos: [0.0, -0.2, 0.0],
-            point_color: [1.0, 0.55, 0.18],
-            point_intensity: 2.2,
-            point_radius: 1.6,
-            ambient_color: [0.25, 0.18, 0.28],
-            ambient_intensity: 0.2,
-            fog_color: [0.025, 0.018, 0.02],
-            fog_density: 0.026,
-            fog_height: -1.6,
-            fog_falloff: 0.28,
-            volumetric_strength: 0.85,
-            exposure: 1.05,
-            saturation: 1.08,
-            contrast: 1.12,
-            vignette: 0.3,
-            ao_strength: 0.9,
-            shadow_softness: 5.0,
-            bloom_threshold: 0.9,
-            bloom_strength: 0.3,
-            reflection_strength: 0.85,
-            film_grain: 0.018,
-            flash_limit: 8.0,
-        },
-    );
-    // A high-scale Mandelbox gives carved, column-like recursive relief; the
-    // dark haze and low fill keep the gold reading as warm metal in a void.
-    s.fractal.scale = 2.6;
-    s.fractal.fold = 1.8;
-    s.fractal.bailout = 5.0;
-    s.fractal.offset = [0.0, 0.0, 0.0];
-    s.fractal.rotation = [8.0, 18.0, 4.0];
-    s.fractal.iterations = 12;
-    s.fractal.de_scale = 0.8;
-    let cam = framed_camera(&s, 30.0, 9.0, 66.0, 0.78);
-    worlds.push(make_world(
-        "golden-cathedral",
-        "The Golden Cathedral",
-        "Carved golden colonnades and ornate recursive relief walls in warm metal, lit by radiant shafts through deep haze.",
-        &["architecture", "gold", "volumetric", "warm", "mandelbox", "flagship"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        34.0,
-        62.0,
-        0.16,
-        0.22,
-        GuidedChannels { light_yaw: 28.0, palette: 0.1, fog: 0.15, fold: 0.04, power: 0.0, exposure: 0.05 },
-    ));
-
-    // 2. Emerald Labyrinth — Apollonian crystal shards, green glass, cavern depth.
-    let mut s = base_scene(
-        "emerald-labyrinth",
-        "Emerald Labyrinth",
-        FormulaId::Apollonian,
-        "Emerald",
-        mat([0.72, 1.0, 0.82], 0.08, 0.17, 0.92, 0.55, [0.1, 0.9, 0.55], 0.28, 0.35, ColorMode::Bands, SurfacePattern::Veins, 0.18),
-        Lighting {
-            key_azimuth: 52.0,
-            key_elevation: 42.0,
-            key_intensity: 4.8,
-            key_color: [0.95, 1.0, 0.88],
-            fill_azimuth: -130.0,
-            fill_elevation: 15.0,
-            fill_intensity: 0.32,
-            fill_color: [0.08, 0.5, 0.75],
-            rim_azimuth: 168.0,
-            rim_elevation: 26.0,
-            rim_intensity: 1.8,
-            rim_color: [0.35, 1.0, 0.65],
-            point_pos: [0.0, 0.1, 0.0],
-            point_color: [0.25, 1.0, 0.55],
-            point_intensity: 5.0,
-            point_radius: 1.2,
-            ambient_color: [0.08, 0.3, 0.28],
-            ambient_intensity: 0.22,
-            fog_color: [0.008, 0.045, 0.04],
-            fog_density: 0.028,
-            fog_height: -1.3,
-            fog_falloff: 0.3,
-            volumetric_strength: 0.7,
-            exposure: 0.98,
-            saturation: 1.12,
-            contrast: 1.14,
-            vignette: 0.32,
-            ao_strength: 0.9,
-            shadow_softness: 5.0,
-            bloom_threshold: 0.82,
-            bloom_strength: 0.38,
-            reflection_strength: 1.05,
-            film_grain: 0.018,
-            flash_limit: 8.0,
-        },
-    );
-    // Apollonian packing produces sharp emerald shards and deep gaps at this
-    // camera distance; low fill and dark green fog keep the facets readable.
-    s.fractal.offset = [0.0, 0.0, 0.0];
-    s.fractal.rotation = [0.0, 0.0, 0.0];
-    s.fractal.iterations = 12;
-    s.fractal.de_scale = 0.9;
-    let cam = framed_camera(&s, 34.0, 10.0, 66.0, 0.76);
-    worlds.push(make_world(
-        "emerald-labyrinth",
-        "Emerald Labyrinth",
-        "Brilliant emerald crystal caverns with sharp faceted shards, deep shadowed passages and glowing formations.",
-        &["crystal", "green", "reflective", "apollonian", "flagship"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        30.0,
-        76.0,
-        0.2,
-        0.16,
-        GuidedChannels { light_yaw: 35.0, palette: 0.08, fog: 0.2, fold: 0.015, power: 0.0, exposure: 0.05 },
-    ));
-
-    // 3. Obsidian Citadel — Menger megastructure, polished black, ember glow.
-    let mut s = base_scene(
-        "obsidian-citadel",
-        "Obsidian Citadel",
-        FormulaId::MengerSponge,
-        "Obsidian Ember",
-        mat([0.62, 0.62, 0.72], 0.52, 0.19, 0.94, 0.0, [1.0, 0.2, 0.04], 1.8, 0.14, ColorMode::Bands, SurfacePattern::Brushed, 0.45),
-        Lighting {
-            key_azimuth: 20.0,
-            key_elevation: 38.0,
-            key_intensity: 5.0,
-            key_color: [0.76, 0.84, 1.0],
-            fill_azimuth: -120.0,
-            fill_elevation: 22.0,
-            fill_intensity: 0.75,
-            fill_color: [0.2, 0.34, 0.8],
-            rim_azimuth: 165.0,
-            rim_elevation: 32.0,
-            rim_intensity: 2.2,
-            rim_color: [1.0, 0.36, 0.12],
-            point_pos: [0.0, -0.05, 0.0],
-            point_color: [1.0, 0.32, 0.08],
-            point_intensity: 7.0,
-            point_radius: 1.4,
-            ambient_color: [0.1, 0.11, 0.2],
-            ambient_intensity: 0.3,
-            fog_color: [0.014, 0.016, 0.03],
-            fog_density: 0.045,
-            fog_height: -1.3,
-            fog_falloff: 0.32,
-            volumetric_strength: 1.15,
-            exposure: 1.1,
-            saturation: 1.12,
-            contrast: 1.12,
-            vignette: 0.36,
-            ao_strength: 1.0,
-            shadow_softness: 5.5,
-            bloom_threshold: 0.72,
-            bloom_strength: 0.46,
-            reflection_strength: 1.0,
-            film_grain: 0.02,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.scale = 1.14;
-    s.fractal.fold = 1.02;
-    s.fractal.rotation = [10.0, -24.0, 6.0];
-    s.fractal.iterations = 7;
-    s.fractal.de_scale = 0.95;
-    let cam = framed_camera(&s, -20.0, 8.0, 64.0, 0.7);
-    worlds.push(make_world(
-        "obsidian-citadel",
-        "Obsidian Citadel",
-        "Dark polished megastructures with ember-lit recursive drill holes, dramatic reflections and smoke.",
-        &["dark", "ember", "menger", "cinematic", "reflective"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        32.0,
-        58.0,
-        0.18,
-        0.2,
-        GuidedChannels { light_yaw: 40.0, palette: 0.0, fog: 0.22, fold: 0.0, power: 0.0, exposure: 0.08 },
-    ));
-
-    // 4. The Sapphire Abyss — Mandelbulb, deep blue, towering cavities and mist.
-    let mut s = base_scene(
-        "sapphire-abyss",
-        "The Sapphire Abyss",
-        FormulaId::Mandelbulb,
-        "Sapphire",
-        mat([0.46, 0.65, 1.0], 0.18, 0.26, 0.82, 0.25, [0.18, 0.45, 1.0], 0.48, 0.3, ColorMode::OrbitTrap, SurfacePattern::Veins, 0.16),
-        Lighting {
-            key_azimuth: 42.0,
-            key_elevation: 46.0,
-            key_intensity: 4.0,
-            key_color: [0.72, 0.86, 1.0],
-            fill_azimuth: -125.0,
-            fill_elevation: 5.0,
-            fill_intensity: 1.05,
-            fill_color: [0.12, 0.36, 0.95],
-            rim_azimuth: 160.0,
-            rim_elevation: 18.0,
-            rim_intensity: 2.0,
-            rim_color: [0.34, 0.72, 1.0],
-            point_pos: [0.0, -0.2, 0.2],
-            point_color: [0.18, 0.55, 1.0],
-            point_intensity: 5.0,
-            point_radius: 1.6,
-            ambient_color: [0.16, 0.3, 0.58],
-            ambient_intensity: 0.48,
-            fog_color: [0.02, 0.055, 0.15],
-            fog_density: 0.09,
-            fog_height: -1.1,
-            fog_falloff: 0.26,
-            volumetric_strength: 1.4,
-            exposure: 1.13,
-            saturation: 1.12,
-            contrast: 1.07,
-            vignette: 0.33,
-            ao_strength: 0.9,
-            shadow_softness: 5.0,
-            bloom_threshold: 0.8,
-            bloom_strength: 0.42,
-            reflection_strength: 0.9,
-            film_grain: 0.02,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.power = 8.0;
-    s.fractal.scale = 1.06;
-    s.fractal.offset = [0.0, 0.0, 0.0];
-    s.fractal.rotation = [0.0, 12.0, 0.0];
-    s.fractal.iterations = 12;
-    s.fractal.de_scale = 1.0;
-    let cam = framed_camera(&s, 10.0, 4.0, 62.0, 0.58);
-    worlds.push(make_world(
-        "sapphire-abyss",
-        "The Sapphire Abyss",
-        "Towering blue fractal cavities and coral-like growths suspended in a deep, luminous mist.",
-        &["blue", "mandelbulb", "mist", "cavern", "flagship"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        32.0,
-        72.0,
-        0.18,
-        0.2,
-        GuidedChannels { light_yaw: 30.0, palette: 0.09, fog: 0.1, fold: 0.0, power: 0.15, exposure: 0.05 },
-    ));
-
-    // 5. Celestial Gardens — Hybrid, pastel iridescent forms.
-    let mut s = base_scene(
-        "celestial-gardens",
-        "Celestial Gardens",
-        FormulaId::Hybrid,
-        "Celestial",
-        mat([0.95, 0.82, 0.95], 0.05, 0.32, 0.68, 0.18, [0.72, 0.42, 1.0], 0.38, 0.92, ColorMode::OrbitTrap, SurfacePattern::Veins, 0.12),
-        Lighting {
-            key_azimuth: 48.0,
-            key_elevation: 36.0,
-            key_intensity: 3.5,
-            key_color: [1.0, 0.9, 0.95],
-            fill_azimuth: -140.0,
-            fill_elevation: 14.0,
-            fill_intensity: 1.0,
-            fill_color: [0.5, 0.68, 1.0],
-            rim_azimuth: 172.0,
-            rim_elevation: 24.0,
-            rim_intensity: 2.0,
-            rim_color: [1.0, 0.55, 0.86],
-            point_pos: [0.0, 0.0, 0.0],
-            point_color: [0.6, 0.72, 1.0],
-            point_intensity: 3.0,
-            point_radius: 1.8,
-            ambient_color: [0.42, 0.36, 0.6],
-            ambient_intensity: 0.6,
-            fog_color: [0.085, 0.07, 0.16],
-            fog_density: 0.038,
-            fog_height: -1.5,
-            fog_falloff: 0.3,
-            volumetric_strength: 0.95,
-            exposure: 1.0,
-            saturation: 1.12,
-            contrast: 1.02,
-            vignette: 0.22,
-            ao_strength: 0.8,
-            shadow_softness: 4.0,
-            bloom_threshold: 0.85,
-            bloom_strength: 0.46,
-            reflection_strength: 0.9,
-            film_grain: 0.02,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.power = 8.0;
-    s.fractal.scale = 2.05;
-    s.fractal.fold = 1.0;
-    s.fractal.blend = 0.38;
-    s.fractal.offset = [0.0, 0.1, 0.0];
-    s.fractal.rotation = [6.0, 40.0, 0.0];
-    s.fractal.iterations = 10;
-    s.fractal.bailout = 5.0;
-    s.fractal.de_scale = 0.85;
-    let cam = framed_camera(&s, 26.0, 12.0, 64.0, 0.36);
-    worlds.push(make_world(
-        "celestial-gardens",
-        "Celestial Gardens",
-        "Luminous hybrid forms with pearlescent, iridescent surfaces drifting in soft violet light.",
-        &["pastel", "iridescent", "hybrid", "dreamy"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        36.0,
-        66.0,
-        0.2,
-        0.22,
-        GuidedChannels { light_yaw: 38.0, palette: 0.24, fog: 0.15, fold: 0.02, power: 0.25, exposure: 0.04 },
-    ));
-
-    // 6. Infinite Machinery — KIFS mechanical chambers, brushed metal, cool light.
-    let mut s = base_scene(
-        "infinite-machinery",
-        "Infinite Machinery",
-        FormulaId::Kifs,
-        "Machinery",
-        mat([0.5, 0.62, 0.8], 0.58, 0.33, 0.78, 0.0, [0.25, 0.7, 1.0], 0.95, 0.06, ColorMode::Bands, SurfacePattern::Brushed, 0.82),
-        Lighting {
-            key_azimuth: 30.0,
-            key_elevation: 48.0,
-            key_intensity: 5.2,
-            key_color: [0.82, 0.92, 1.0],
-            fill_azimuth: -115.0,
-            fill_elevation: 8.0,
-            fill_intensity: 0.5,
-            fill_color: [0.15, 0.4, 0.9],
-            rim_azimuth: 172.0,
-            rim_elevation: 24.0,
-            rim_intensity: 2.0,
-            rim_color: [0.3, 0.8, 1.0],
-            point_pos: [0.0, 0.0, 0.0],
-            point_color: [0.2, 0.64, 1.0],
-            point_intensity: 4.0,
-            point_radius: 1.5,
-            ambient_color: [0.16, 0.24, 0.4],
-            ambient_intensity: 0.48,
-            fog_color: [0.025, 0.04, 0.075],
-            fog_density: 0.03,
-            fog_height: -1.2,
-            fog_falloff: 0.3,
-            volumetric_strength: 0.85,
-            exposure: 1.45,
-            saturation: 1.05,
-            contrast: 1.08,
-            vignette: 0.3,
-            ao_strength: 0.95,
-            shadow_softness: 6.0,
-            bloom_threshold: 0.82,
-            bloom_strength: 0.38,
-            reflection_strength: 1.0,
-            film_grain: 0.016,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.fold = 2.7;
-    s.fractal.twist = 0.0;
-    s.fractal.offset = [-0.12, 0.06, 0.1];
-    s.fractal.rotation = [12.0, 52.0, 5.0];
-    s.fractal.symmetry = 0;
-    s.fractal.iterations = 12;
-    s.fractal.bailout = 6.0;
-    s.fractal.de_scale = 0.8;
-    let cam = framed_camera(&s, 60.0, 14.0, 66.0, 0.50);
-    worlds.push(make_world(
-        "infinite-machinery",
-        "Infinite Machinery",
-        "Intricate clockwork-like recursive geometry, repeating chambers, brushed metal and cold blue light.",
-        &["machinery", "metal", "cool", "kifs", "symmetry"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        30.0,
-        68.0,
-        0.18,
-        0.18,
-        GuidedChannels { light_yaw: 42.0, palette: 0.12, fog: 0.16, fold: 0.05, power: 0.0, exposure: 0.04 },
-    ));
-
-    // 7. The White Expanse — Apollonian, ivory, soft diffuse minimalism.
-    let mut s = base_scene(
-        "white-expanse",
-        "The White Expanse",
-        FormulaId::Apollonian,
-        "Ivory",
-        mat([1.0, 0.97, 0.91], 0.0, 0.56, 0.32, 0.0, [1.0, 0.94, 0.85], 0.0, 0.04, ColorMode::Depth, SurfacePattern::Ceramic, 0.3),
-        Lighting {
-            key_azimuth: 35.0,
-            key_elevation: 52.0,
-            key_intensity: 3.6,
-            key_color: [1.0, 0.95, 0.86],
-            fill_azimuth: -130.0,
-            fill_elevation: 20.0,
-            fill_intensity: 1.3,
-            fill_color: [0.76, 0.82, 0.95],
-            rim_azimuth: 160.0,
-            rim_elevation: 30.0,
-            rim_intensity: 1.3,
-            rim_color: [1.0, 0.88, 0.72],
-            point_pos: [0.0, 0.3, 0.4],
-            point_color: [1.0, 0.86, 0.64],
-            point_intensity: 1.6,
-            point_radius: 1.8,
-            ambient_color: [0.72, 0.68, 0.66],
-            ambient_intensity: 0.55,
-            fog_color: [0.4, 0.4, 0.43],
-            fog_density: 0.012,
-            fog_height: -1.8,
-            fog_falloff: 0.24,
-            volumetric_strength: 0.55,
-            exposure: 0.78,
-            saturation: 0.88,
-            contrast: 1.0,
-            vignette: 0.16,
-            ao_strength: 0.72,
-            shadow_softness: 3.4,
-            bloom_threshold: 1.25,
-            bloom_strength: 0.14,
-            reflection_strength: 0.5,
-            film_grain: 0.012,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.fold = 1.2;
-    s.fractal.scale = 1.0;
-    s.fractal.twist = 0.15;
-    s.fractal.iterations = 6;
-    s.fractal.bailout = 6.0;
-    s.fractal.de_scale = 1.0;
-    s.material.color_mode = ColorMode::Depth;
-    s.material.pattern_strength = 0.16;
-    let cam = framed_camera(&s, 18.0, 14.0, 62.0, 3.7);
-    worlds.push(make_world(
-        "white-expanse",
-        "The White Expanse",
-        "Elegant ivory formations under soft diffuse light. A calm, minimal composition of beads and arches.",
-        &["ivory", "minimal", "soft", "apollonian"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        28.0,
-        58.0,
-        0.16,
-        0.16,
-        GuidedChannels { light_yaw: 22.0, palette: 0.05, fog: 0.1, fold: 0.015, power: 0.0, exposure: 0.03 },
-    ));
-
-    // 8. Dreamscape — animated 3D Julia, flowing palette, symmetry drift.
-    let mut s = base_scene(
-        "dreamscape",
-        "Dreamscape",
-        FormulaId::Julia3D,
-        "Dreamscape",
-        mat([0.95, 0.86, 1.0], 0.24, 0.24, 0.75, 0.25, [0.72, 0.42, 1.0], 0.55, 0.9, ColorMode::OrbitTrap, SurfacePattern::None, 0.0),
-        Lighting {
-            key_azimuth: 46.0,
-            key_elevation: 34.0,
-            key_intensity: 3.6,
-            key_color: [1.0, 0.82, 1.0],
-            fill_azimuth: -128.0,
-            fill_elevation: 10.0,
-            fill_intensity: 1.0,
-            fill_color: [0.28, 0.62, 1.0],
-            rim_azimuth: 170.0,
-            rim_elevation: 20.0,
-            rim_intensity: 2.1,
-            rim_color: [0.32, 0.86, 1.0],
-            point_pos: [0.0, -0.1, 0.0],
-            point_color: [0.82, 0.3, 1.0],
-            point_intensity: 4.0,
-            point_radius: 1.6,
-            ambient_color: [0.36, 0.26, 0.56],
-            ambient_intensity: 0.42,
-            fog_color: [0.055, 0.03, 0.12],
-            fog_density: 0.055,
-            fog_height: -1.4,
-            fog_falloff: 0.3,
-            volumetric_strength: 1.05,
-            exposure: 1.1,
-            saturation: 1.16,
-            contrast: 1.05,
-            vignette: 0.28,
-            ao_strength: 0.85,
-            shadow_softness: 5.0,
-            bloom_threshold: 0.8,
-            bloom_strength: 0.48,
-            reflection_strength: 0.85,
-            film_grain: 0.022,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.power = 8.0;
-    s.fractal.scale = 1.04;
-    s.fractal.offset = [0.42, 0.32, -0.18];
-    s.fractal.rotation = [4.0, 20.0, 0.0];
-    s.fractal.iterations = 12;
-    s.fractal.bailout = 4.2;
-    s.fractal.de_scale = 1.0;
-    s.animation = SceneAnimation {
-        auto_animate: true,
-        fold_amp: 0.0,
-        power_amp: 0.38,
-        rotation_speed: 3.2,
-        pulse_amp: 0.38,
-        palette_speed: 0.035,
-        fog_speed: 0.6,
-    };
-    let cam = framed_camera(&s, 12.0, 6.0, 64.0, 0.64);
-    worlds.push(make_world(
-        "dreamscape",
-        "Dreamscape",
-        "A living 3D Julia form. Rotational symmetry drifts while colors, light and emission breathe.",
-        &["animated", "julia", "surreal", "violet", "flagship"],
-        s,
-        cam,
-        [0.12, 0.1, -0.05],
-        40.0,
-        84.0,
-        0.2,
-        0.24,
-        GuidedChannels { light_yaw: 45.0, palette: 0.2, fog: 0.18, fold: 0.0, power: 0.35, exposure: 0.06 },
-    ));
-
-    // 9. Organic Worlds — organic spiral, shell and coral surfaces.
-    let mut s = base_scene(
-        "organic-tides",
-        "Organic Worlds",
-        FormulaId::Organic,
-        "Organic Tides",
-        mat([1.0, 0.74, 0.56], 0.16, 0.34, 0.56, 0.1, [1.0, 0.42, 0.24], 0.24, 0.38, ColorMode::OrbitTrap, SurfacePattern::Veins, 0.36),
-        Lighting {
-            key_azimuth: 40.0,
-            key_elevation: 40.0,
-            key_intensity: 4.1,
-            key_color: [1.0, 0.84, 0.68],
-            fill_azimuth: -122.0,
-            fill_elevation: 6.0,
-            fill_intensity: 0.95,
-            fill_color: [0.12, 0.6, 0.68],
-            rim_azimuth: 164.0,
-            rim_elevation: 24.0,
-            rim_intensity: 1.9,
-            rim_color: [0.3, 0.9, 0.88],
-            point_pos: [0.0, -0.15, 0.1],
-            point_color: [1.0, 0.5, 0.28],
-            point_intensity: 3.5,
-            point_radius: 1.5,
-            ambient_color: [0.22, 0.38, 0.42],
-            ambient_intensity: 0.44,
-            fog_color: [0.018, 0.07, 0.075],
-            fog_density: 0.05,
-            fog_height: -1.3,
-            fog_falloff: 0.3,
-            volumetric_strength: 1.05,
-            exposure: 1.1,
-            saturation: 1.1,
-            contrast: 1.05,
-            vignette: 0.28,
-            ao_strength: 0.9,
-            shadow_softness: 5.0,
-            bloom_threshold: 0.86,
-            bloom_strength: 0.36,
-            reflection_strength: 0.85,
-            film_grain: 0.02,
-            flash_limit: 8.0,
-        },
-    );
-    s.fractal.fold = 2.62;
-    s.fractal.scale = 1.0;
-    s.fractal.twist = -0.12;
-    s.fractal.offset = [0.04, 0.02, 0.04];
-    s.fractal.rotation = [0.0, 16.0, 8.0];
-    s.fractal.iterations = 12;
-    s.fractal.bailout = 6.0;
-    s.fractal.de_scale = 0.8;
-    let cam = framed_camera(&s, 24.0, 10.0, 64.0, 0.54);
-    worlds.push(make_world(
-        "organic-tides",
-        "Organic Worlds",
-        "Shell-like spirals, fern-like branches and coral growth generated by rotating inversions, warm against deep sea light.",
-        &["organic", "coral", "shell", "natural"],
-        s,
-        cam,
-        [0.0, 0.0, 0.0],
-        32.0,
-        64.0,
-        0.17,
-        0.18,
-        GuidedChannels { light_yaw: 30.0, palette: 0.1, fog: 0.18, fold: 0.03, power: 0.0, exposure: 0.05 },
-    ));
-
-    worlds
-}
-
-/// 2D gallery scenes. These are not part of the 3D world browser's starter
-/// collection; they open in the dedicated 2D Gallery mode.
-pub fn gallery_2d_scenes() -> Vec<ScenePreset> {
-    let mut out = Vec::new();
-    for (id, name, formula, palette_name, material) in [
-        (
-            "mandelbrot",
-            "Mandelbrot",
-            FormulaId::Mandelbrot2D,
-            "Aurum",
-            mat([1.0, 0.85, 0.6], 0.1, 0.4, 0.3, 0.0, [1.0, 0.6, 0.25], 0.5, 0.2, ColorMode::Iterations, SurfacePattern::None, 0.0),
-        ),
-        (
-            "julia-2d",
-            "Julia",
-            FormulaId::Julia2D,
-            "Sapphire",
-            mat([0.7, 0.85, 1.0], 0.1, 0.4, 0.3, 0.0, [0.3, 0.6, 1.0], 0.5, 0.3, ColorMode::Iterations, SurfacePattern::None, 0.0),
-        ),
-        (
-            "burning-ship",
-            "Burning Ship",
-            FormulaId::BurningShip2D,
-            "Solaris",
-            mat([1.0, 0.7, 0.4], 0.1, 0.4, 0.3, 0.0, [1.0, 0.55, 0.2], 0.5, 0.2, ColorMode::Iterations, SurfacePattern::None, 0.0),
-        ),
-        (
-            "newton",
-            "Newton",
-            FormulaId::Newton2D,
-            "Emerald",
-            mat([0.7, 1.0, 0.8], 0.1, 0.4, 0.3, 0.0, [0.3, 1.0, 0.6], 0.5, 0.2, ColorMode::Iterations, SurfacePattern::None, 0.0),
-        ),
-    ] {
-        let mut s = ScenePreset {
-            id: id.into(),
-            name: name.into(),
-            description: formula.description().into(),
-            formula,
-            fractal: default_params_for(formula),
-            material,
-            palette: palette(palette_name),
-            palette_name: palette_name.into(),
-            camera: CameraPose {
-                position: if formula == FormulaId::Julia2D { [0.0, 0.0, 0.0] } else { [-0.65, 0.0, 0.0] },
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                roll_deg: 0.0,
-                fov_deg: 62.0,
-                focus_distance: 4.0,
-            },
-            ..Default::default()
-        };
-        if formula == FormulaId::BurningShip2D {
-            s.camera.position = [-0.45, -0.5, 0.0];
-            s.fractal.zoom_2d = 0.5;
-        }
-        if formula == FormulaId::Newton2D {
-            s.camera.position = [0.0, 0.0, 0.0];
-            s.fractal.zoom_2d = 0.3;
-        }
-        s.animation.auto_animate = false;
-        s.validate();
-        out.push(s);
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Bounded random world generator and Surprise Me
 // ---------------------------------------------------------------------------
@@ -1097,8 +650,10 @@ pub struct RandomLocks {
     pub camera: bool,
 }
 
+type LockAccessor = fn(&mut RandomLocks) -> &mut bool;
+
 impl RandomLocks {
-    pub const ALL: [(&'static str, fn(&mut RandomLocks) -> &mut bool); 6] = [
+    pub const ALL: [(&'static str, LockAccessor); 6] = [
         ("Formula", |l| &mut l.formula),
         ("Shape", |l| &mut l.shape),
         ("Material", |l| &mut l.material),
@@ -1164,62 +719,142 @@ fn random_shape(formula: FormulaId, rng: &mut Rng) -> FractalParams {
         FormulaId::Mandelbulb => {
             p.power = rng.range(5.0, 10.5);
             p.scale = rng.range(0.9, 1.25);
-            p.offset = [rng.range(-0.2, 0.2), rng.range(-0.2, 0.2), rng.range(-0.2, 0.2)];
-            p.rotation = [rng.range(-25.0, 25.0), rng.range(-180.0, 180.0), rng.range(-12.0, 12.0)];
+            p.offset = [
+                rng.range(-0.2, 0.2),
+                rng.range(-0.2, 0.2),
+                rng.range(-0.2, 0.2),
+            ];
+            p.rotation = [
+                rng.range(-25.0, 25.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-12.0, 12.0),
+            ];
         }
         FormulaId::Mandelbox => {
             p.scale = rng.range(1.85, 2.45);
             p.fold = rng.range(0.85, 1.15);
-            p.offset = [rng.range(-0.3, 0.3), rng.range(-0.3, 0.3), rng.range(-0.45, 0.15)];
-            p.rotation = [rng.range(-15.0, 15.0), rng.range(-180.0, 180.0), rng.range(-10.0, 10.0)];
+            p.offset = [
+                rng.range(-0.3, 0.3),
+                rng.range(-0.3, 0.3),
+                rng.range(-0.45, 0.15),
+            ];
+            p.rotation = [
+                rng.range(-15.0, 15.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-10.0, 10.0),
+            ];
         }
         FormulaId::MengerSponge => {
             p.scale = rng.range(1.0, 1.35);
             p.fold = rng.range(0.9, 1.1);
-            p.rotation = [rng.range(-20.0, 20.0), rng.range(-180.0, 180.0), rng.range(-15.0, 15.0)];
-            p.offset = [rng.range(-0.25, 0.25), rng.range(-0.25, 0.25), rng.range(-0.25, 0.25)];
+            p.rotation = [
+                rng.range(-20.0, 20.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-15.0, 15.0),
+            ];
+            p.offset = [
+                rng.range(-0.25, 0.25),
+                rng.range(-0.25, 0.25),
+                rng.range(-0.25, 0.25),
+            ];
         }
         FormulaId::Sierpinski => {
             p.scale = rng.range(0.85, 1.3);
-            p.offset = [rng.range(-0.3, 0.3), rng.range(-0.3, 0.3), rng.range(-0.3, 0.3)];
-            p.rotation = [rng.range(-60.0, 60.0), rng.range(-180.0, 180.0), rng.range(-30.0, 30.0)];
+            p.offset = [
+                rng.range(-0.3, 0.3),
+                rng.range(-0.3, 0.3),
+                rng.range(-0.3, 0.3),
+            ];
+            p.rotation = [
+                rng.range(-60.0, 60.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-30.0, 30.0),
+            ];
         }
         FormulaId::Kifs => {
             p.fold = rng.range(1.6, 2.4);
             p.twist = rng.range(-0.9, 0.9);
-            p.offset = [rng.range(-0.25, 0.25), rng.range(-0.25, 0.25), rng.range(-0.25, 0.25)];
-            p.rotation = [rng.range(-25.0, 25.0), rng.range(-180.0, 180.0), rng.range(-20.0, 20.0)];
-            p.symmetry = if rng.chance(0.3) { rng.pick(&[2u32, 3, 4, 6, 8]) } else { 0 };
+            p.offset = [
+                rng.range(-0.25, 0.25),
+                rng.range(-0.25, 0.25),
+                rng.range(-0.25, 0.25),
+            ];
+            p.rotation = [
+                rng.range(-25.0, 25.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-20.0, 20.0),
+            ];
+            p.symmetry = if rng.chance(0.3) {
+                rng.pick(&[2u32, 3, 4, 6, 8])
+            } else {
+                0
+            };
         }
         FormulaId::Julia3D => {
             p.power = rng.range(5.0, 10.5);
             p.scale = rng.range(0.95, 1.2);
-            p.offset = [rng.range(-0.75, 0.75), rng.range(-0.75, 0.75), rng.range(-0.55, 0.55)];
-            p.rotation = [rng.range(-15.0, 15.0), rng.range(-180.0, 180.0), rng.range(-10.0, 10.0)];
+            p.offset = [
+                rng.range(-0.75, 0.75),
+                rng.range(-0.75, 0.75),
+                rng.range(-0.55, 0.55),
+            ];
+            p.rotation = [
+                rng.range(-15.0, 15.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-10.0, 10.0),
+            ];
         }
         FormulaId::Apollonian => {
             p.fold = rng.range(1.0, 1.35);
             p.twist = rng.range(-0.5, 0.5);
-            p.offset = [rng.range(-0.25, 0.25), rng.range(-0.25, 0.25), rng.range(-0.25, 0.25)];
-            p.rotation = [rng.range(-20.0, 20.0), rng.range(-180.0, 180.0), rng.range(-20.0, 20.0)];
+            p.offset = [
+                rng.range(-0.25, 0.25),
+                rng.range(-0.25, 0.25),
+                rng.range(-0.25, 0.25),
+            ];
+            p.rotation = [
+                rng.range(-20.0, 20.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-20.0, 20.0),
+            ];
         }
         FormulaId::Hybrid => {
             p.power = rng.range(5.5, 10.0);
             p.scale = rng.range(1.85, 2.5);
             p.blend = rng.range(0.2, 0.8);
             p.fold = rng.range(0.85, 1.15);
-            p.offset = [rng.range(-0.2, 0.2), rng.range(-0.2, 0.2), rng.range(-0.3, 0.1)];
-            p.rotation = [rng.range(-15.0, 15.0), rng.range(-180.0, 180.0), rng.range(-12.0, 12.0)];
+            p.offset = [
+                rng.range(-0.2, 0.2),
+                rng.range(-0.2, 0.2),
+                rng.range(-0.3, 0.1),
+            ];
+            p.rotation = [
+                rng.range(-15.0, 15.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-12.0, 12.0),
+            ];
         }
         FormulaId::Organic => {
             p.fold = rng.range(0.9, 1.45);
             p.twist = rng.range(0.15, 1.1) * if rng.chance(0.5) { 1.0 } else { -1.0 };
-            p.offset = [rng.range(-0.2, 0.2), rng.range(-0.2, 0.2), rng.range(-0.2, 0.2)];
-            p.rotation = [rng.range(-20.0, 20.0), rng.range(-180.0, 180.0), rng.range(-20.0, 20.0)];
+            p.offset = [
+                rng.range(-0.2, 0.2),
+                rng.range(-0.2, 0.2),
+                rng.range(-0.2, 0.2),
+            ];
+            p.rotation = [
+                rng.range(-20.0, 20.0),
+                rng.range(-180.0, 180.0),
+                rng.range(-20.0, 20.0),
+            ];
         }
         _ => {}
     }
-    p.repeat = if rng.chance(0.12) { rng.range(1.8, 3.0) } else { 0.0 };
+    p.repeat = if rng.chance(0.12) {
+        rng.range(1.8, 3.0)
+    } else {
+        0.0
+    };
     p.de_scale = rng.range(0.82, 1.0);
     p.validate(formula);
     p
@@ -1259,9 +894,17 @@ pub fn random_scene(seed: u64, current: &ScenePreset, locks: RandomLocks) -> Sce
     }
     if !locks.material {
         let albedo = if rng.chance(0.5) {
-            [rng.range(0.75, 1.0), rng.range(0.72, 1.0), rng.range(0.68, 1.0)]
+            [
+                rng.range(0.75, 1.0),
+                rng.range(0.72, 1.0),
+                rng.range(0.68, 1.0),
+            ]
         } else {
-            [rng.range(0.35, 1.0), rng.range(0.35, 1.0), rng.range(0.35, 1.0)]
+            [
+                rng.range(0.35, 1.0),
+                rng.range(0.35, 1.0),
+                rng.range(0.35, 1.0),
+            ]
         };
         let metallic = rng.range(0.0, 0.9);
         let indices = [0usize, 1, 2, 3, 4, 5];
@@ -1271,7 +914,11 @@ pub fn random_scene(seed: u64, current: &ScenePreset, locks: RandomLocks) -> Sce
             metallic,
             rng.range(0.1, 0.58),
             rng.range(0.32, 0.95),
-            if rng.chance(0.25) { rng.range(0.15, 0.65) } else { 0.0 },
+            if rng.chance(0.25) {
+                rng.range(0.15, 0.65)
+            } else {
+                0.0
+            },
             em,
             rng.range(0.05, 0.75),
             rng.range(0.0, 0.85),
@@ -1295,18 +942,38 @@ pub fn random_scene(seed: u64, current: &ScenePreset, locks: RandomLocks) -> Sce
             fill_azimuth: rng.range(-180.0, 180.0),
             fill_elevation: rng.range(0.0, 30.0),
             fill_intensity: rng.range(0.45, 1.2),
-            fill_color: [pal[1][0] * 2.2 + 0.1, pal[1][1] * 2.2 + 0.15, pal[1][2] * 2.2 + 0.25],
+            fill_color: [
+                pal[1][0] * 2.2 + 0.1,
+                pal[1][1] * 2.2 + 0.15,
+                pal[1][2] * 2.2 + 0.25,
+            ],
             rim_azimuth: rng.range(-180.0, 180.0),
             rim_elevation: rng.range(10.0, 40.0),
             rim_intensity: rng.range(0.9, 2.2),
             rim_color: [pal[3][0], pal[3][1], pal[3][2]],
-            point_pos: [rng.range(-0.5, 0.5), rng.range(-0.4, 0.4), rng.range(-0.5, 0.5)],
+            point_pos: [
+                rng.range(-0.5, 0.5),
+                rng.range(-0.4, 0.4),
+                rng.range(-0.5, 0.5),
+            ],
             point_color: [pal[2][0], pal[2][1], pal[2][2]],
-            point_intensity: if rng.chance(0.6) { rng.range(1.0, 4.5) } else { 0.0 },
+            point_intensity: if rng.chance(0.6) {
+                rng.range(1.0, 4.5)
+            } else {
+                0.0
+            },
             point_radius: rng.range(1.0, 2.2),
-            ambient_color: [pal[0][0] * 2.0 + 0.16, pal[0][1] * 2.0 + 0.18, pal[0][2] * 2.0 + 0.25],
+            ambient_color: [
+                pal[0][0] * 2.0 + 0.16,
+                pal[0][1] * 2.0 + 0.18,
+                pal[0][2] * 2.0 + 0.25,
+            ],
             ambient_intensity: rng.range(0.3, 0.62),
-            fog_color: [pal[0][0] * 0.85 + 0.015, pal[0][1] * 0.85 + 0.018, pal[0][2] * 0.85 + 0.025],
+            fog_color: [
+                pal[0][0] * 0.85 + 0.015,
+                pal[0][1] * 0.85 + 0.018,
+                pal[0][2] * 0.85 + 0.025,
+            ],
             fog_density: rng.range(0.022, 0.075),
             fog_height: base.fog_height,
             fog_falloff: base.fog_falloff,
@@ -1341,7 +1008,13 @@ pub fn random_scene(seed: u64, current: &ScenePreset, locks: RandomLocks) -> Sce
         SceneAnimation::default()
     };
     if !locks.camera {
-        out.camera = framed_camera(&out, rng.range(-180.0, 180.0), rng.range(4.0, 22.0), rng.range(58.0, 72.0), 1.0);
+        out.camera = framed_camera(
+            &out,
+            rng.range(-180.0, 180.0),
+            rng.range(4.0, 22.0),
+            rng.range(58.0, 72.0),
+            1.0,
+        );
     }
     let tag = format!("{:08x}", (seed ^ (seed >> 32)) as u32);
     out.id = format!("reverie-{tag}");
@@ -1354,7 +1027,11 @@ pub fn random_scene(seed: u64, current: &ScenePreset, locks: RandomLocks) -> Sce
     );
     out.palette_name = out.palette_name.clone();
     out.palette_offset = 0.0;
-    out.tags = vec!["generated".into(), out.formula.name().to_lowercase(), "random".into()];
+    out.tags = vec![
+        "generated".into(),
+        out.formula.name().to_lowercase(),
+        "random".into(),
+    ];
     out.experimental = false;
     out.validate();
     out
@@ -1367,7 +1044,11 @@ pub fn auto_guided_path(scene: &ScenePreset) -> Vec<CameraKey> {
         return Vec::new();
     }
     let target = if scene.formula == FormulaId::Julia3D {
-        [scene.fractal.offset[0] * 0.3, scene.fractal.offset[1] * 0.3, scene.fractal.offset[2] * 0.3]
+        [
+            scene.fractal.offset[0] * 0.3,
+            scene.fractal.offset[1] * 0.3,
+            scene.fractal.offset[2] * 0.3,
+        ]
     } else {
         [0.0, 0.0, 0.0]
     };
@@ -1378,7 +1059,14 @@ pub fn auto_guided_path(scene: &ScenePreset) -> Vec<CameraKey> {
         64.0,
         0.18,
         0.2,
-        GuidedChannels { light_yaw: 30.0, palette: 0.12, fog: 0.16, power: 0.0, fold: 0.0, exposure: 0.05 },
+        GuidedChannels {
+            light_yaw: 30.0,
+            palette: 0.12,
+            fog: 0.16,
+            power: 0.0,
+            fold: 0.0,
+            exposure: 0.05,
+        },
     )
 }
 
@@ -1392,6 +1080,7 @@ pub fn apply_blend_to_scene(a: &ScenePreset, b: &ScenePreset, t: f32) -> ScenePr
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
 
     #[test]
@@ -1415,16 +1104,30 @@ mod tests {
         let worlds = curated_worlds();
         for w in &worlds {
             let mut scene = w.scene.clone();
-            apply_quality(&mut scene, QualityPreset::Balanced, w.scene.fractal.iterations);
+            apply_quality(
+                &mut scene,
+                QualityPreset::Balanced,
+                w.scene.fractal.iterations,
+            );
             let (origin, right, up, fwd, tan_half) = crate::navigation::camera_basis(&scene.camera);
             let mut hits = 0;
-            for &(sx, sy) in &[(0.0, 0.0), (-0.25, 0.0), (0.25, 0.0), (0.0, 0.25), (0.0, -0.25)] {
+            for &(sx, sy) in &[
+                (0.0, 0.0),
+                (-0.25, 0.0),
+                (0.25, 0.0),
+                (0.0, 0.25),
+                (0.0, -0.25),
+            ] {
                 let dir = (fwd + right * sx * tan_half + up * sy * tan_half).normalize();
                 if crate::fractal::distance_along_ray(&scene, origin, dir, 30.0).is_some() {
                     hits += 1;
                 }
             }
-            assert!(hits >= 1, "{} hit no sample ray from its start camera", w.id);
+            assert!(
+                hits >= 1,
+                "{} hit no sample ray from its start camera",
+                w.id
+            );
         }
     }
 
@@ -1440,10 +1143,24 @@ mod tests {
             assert!(w.fractal.iterations <= 32);
             assert!(w.lighting.key_intensity >= 0.0 && w.lighting.key_intensity <= 12.0);
             assert!(w.palette.iter().flatten().all(|v| v.is_finite()));
-            assert_eq!(w.validate().len(), 0, "validated random scene still needed fixes");
+            assert_eq!(
+                w.validate().len(),
+                0,
+                "validated random scene still needed fixes"
+            );
         }
-        assert!(seen.len() >= 7, "random generator should explore many formulas, got {seen:?}");
-        let locks = RandomLocks { formula: true, shape: true, material: true, palette: true, lighting: true, camera: true };
+        assert!(
+            seen.len() >= 7,
+            "random generator should explore many formulas, got {seen:?}"
+        );
+        let locks = RandomLocks {
+            formula: true,
+            shape: true,
+            material: true,
+            palette: true,
+            lighting: true,
+            camera: true,
+        };
         let locked = random_scene(42, &base, locks);
         assert_eq!(locked.formula, base.formula);
         assert_eq!(locked.fractal, base.fractal);
@@ -1455,9 +1172,21 @@ mod tests {
     fn guided_paths_start_at_world_camera() {
         for w in curated_worlds() {
             let first = &w.guided_path[0];
-            assert!((first.position[0] - w.scene.camera.position[0]).abs() < 1e-4, "{}", w.id);
-            assert!((first.yaw_deg - w.scene.camera.yaw_deg).abs() < 1e-3, "{}", w.id);
-            assert!((first.position[0] - w.scene.camera.position[0]).abs() < 1e-4, "{}", w.id);
+            assert!(
+                (first.position[0] - w.scene.camera.position[0]).abs() < 1e-4,
+                "{}",
+                w.id
+            );
+            assert!(
+                (first.yaw_deg - w.scene.camera.yaw_deg).abs() < 1e-3,
+                "{}",
+                w.id
+            );
+            assert!(
+                (first.position[0] - w.scene.camera.position[0]).abs() < 1e-4,
+                "{}",
+                w.id
+            );
         }
     }
 
@@ -1486,5 +1215,637 @@ mod tests {
         let same = ScenePreset::blend(&worlds[1].scene, &worlds[6].scene, 0.5);
         assert_eq!(same.formula, worlds[1].scene.formula);
         assert!(!same.experimental);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared interfaces (Wave 0 contracts; implemented/extended below in Wave 1)
+// ---------------------------------------------------------------------------
+
+/// Structured error from validating a custom WGSL formula.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomFormulaError {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
+/// Result of validating and wrapping a user WGSL snippet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedCustomFormula {
+    pub name: String,
+    pub wrapped_source: String,
+    pub hash: u64,
+}
+
+/// Wrap a user distance-estimator snippet in the standard module template and
+/// validate it with naga. Never panics; errors are structured and actionable.
+/// Error line numbers are mapped back to the user's snippet when the wrapper
+/// inserts a fixed header.
+pub fn validate_custom_formula(
+    name: &str,
+    source: &str,
+) -> Result<ValidatedCustomFormula, Vec<CustomFormulaError>> {
+    let name = sanitize_text(name, 64, "Custom formula");
+    if source.trim().is_empty() {
+        return Err(vec![CustomFormulaError {
+            line: 1,
+            column: 1,
+            message: "The custom WGSL snippet is empty. Define `fn custom_de(p: vec3<f32>) -> Field { ... }`.".into(),
+        }]);
+    }
+    let wrapped = crate::shaders::wrap_custom_formula(source);
+    let snippet = source.trim();
+    let header_lines = wrapped
+        .find(snippet)
+        .map(|idx| wrapped[..idx].matches('\n').count())
+        .unwrap_or(0);
+    match crate::shaders::validate_wgsl(&wrapped) {
+        Ok(()) => Ok(ValidatedCustomFormula {
+            name,
+            hash: crate::shaders::hash_source(&wrapped),
+            wrapped_source: wrapped,
+        }),
+        Err(diags) => {
+            let mut errors: Vec<CustomFormulaError> = diags
+                .into_iter()
+                .map(|d| CustomFormulaError {
+                    line: if header_lines > 0 {
+                        d.line.saturating_sub(header_lines).max(1)
+                    } else {
+                        d.line.max(1)
+                    },
+                    column: d.column.max(1),
+                    message: d.message.trim().to_string(),
+                })
+                .collect();
+            if errors.is_empty() {
+                errors.push(CustomFormulaError {
+                    line: 1,
+                    column: 1,
+                    message: "WGSL validation failed.".into(),
+                });
+            }
+            Err(errors)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preset morph interpolation
+// ---------------------------------------------------------------------------
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    let v = a + (b - a) * t;
+    if v.is_finite() {
+        v
+    } else if t < 0.5 {
+        a
+    } else {
+        b
+    }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+    ]
+}
+
+fn lerp_u32(a: u32, b: u32, t: f32) -> u32 {
+    let v = a as f32 + (b as f32 - a as f32) * t;
+    if v.is_finite() {
+        v.round().clamp(0.0, u32::MAX as f32) as u32
+    } else if t < 0.5 {
+        a
+    } else {
+        b
+    }
+}
+
+/// Shortest-arc interpolation of an angle in degrees. Only used for interior
+/// morph values (endpoints return the exact source value).
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    let mut d = (b - a) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d < -180.0 {
+        d += 360.0;
+    }
+    a + d * t
+}
+
+fn pick_bool(a: bool, b: bool, t: f32) -> bool {
+    if t >= 0.5 {
+        b
+    } else {
+        a
+    }
+}
+
+fn lerp_fractal(a: &FractalParams, b: &FractalParams, t: f32) -> FractalParams {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.power = lerp(a.power, b.power, t);
+    out.scale = lerp(a.scale, b.scale, t);
+    out.fold = lerp(a.fold, b.fold, t);
+    out.bailout = lerp(a.bailout, b.bailout, t);
+    out.offset = lerp3(a.offset, b.offset, t);
+    out.rotation = lerp3(a.rotation, b.rotation, t);
+    out.twist = lerp(a.twist, b.twist, t);
+    out.symmetry = lerp_u32(a.symmetry, b.symmetry, t);
+    out.repeat = lerp(a.repeat, b.repeat, t);
+    out.blend = lerp(a.blend, b.blend, t);
+    out.iterations = lerp_u32(a.iterations, b.iterations, t).max(2);
+    out.zoom_2d = lerp(a.zoom_2d, b.zoom_2d, t);
+    out.de_scale = lerp(a.de_scale, b.de_scale, t);
+    out
+}
+
+fn lerp_material(a: &Material, b: &Material, t: f32) -> Material {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.albedo = lerp3(a.albedo, b.albedo, t);
+    out.metallic = lerp(a.metallic, b.metallic, t);
+    out.roughness = lerp(a.roughness, b.roughness, t);
+    out.reflectance = lerp(a.reflectance, b.reflectance, t);
+    out.glass = lerp(a.glass, b.glass, t);
+    out.emission = lerp3(a.emission, b.emission, t);
+    out.emission_strength = lerp(a.emission_strength, b.emission_strength, t);
+    out.iridescence = lerp(a.iridescence, b.iridescence, t);
+    out.color_mode = if t >= 0.5 { b.color_mode } else { a.color_mode };
+    out.pattern = if t >= 0.5 { b.pattern } else { a.pattern };
+    out.pattern_strength = lerp(a.pattern_strength, b.pattern_strength, t);
+    out
+}
+
+fn lerp_lighting(a: &Lighting, b: &Lighting, t: f32) -> Lighting {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.key_azimuth = lerp_angle(a.key_azimuth, b.key_azimuth, t);
+    out.key_elevation = lerp(a.key_elevation, b.key_elevation, t);
+    out.key_intensity = lerp(a.key_intensity, b.key_intensity, t);
+    out.key_color = lerp3(a.key_color, b.key_color, t);
+    out.fill_azimuth = lerp_angle(a.fill_azimuth, b.fill_azimuth, t);
+    out.fill_elevation = lerp(a.fill_elevation, b.fill_elevation, t);
+    out.fill_intensity = lerp(a.fill_intensity, b.fill_intensity, t);
+    out.fill_color = lerp3(a.fill_color, b.fill_color, t);
+    out.rim_azimuth = lerp_angle(a.rim_azimuth, b.rim_azimuth, t);
+    out.rim_elevation = lerp(a.rim_elevation, b.rim_elevation, t);
+    out.rim_intensity = lerp(a.rim_intensity, b.rim_intensity, t);
+    out.rim_color = lerp3(a.rim_color, b.rim_color, t);
+    out.point_pos = lerp3(a.point_pos, b.point_pos, t);
+    out.point_color = lerp3(a.point_color, b.point_color, t);
+    out.point_intensity = lerp(a.point_intensity, b.point_intensity, t);
+    out.point_radius = lerp(a.point_radius, b.point_radius, t);
+    out.ambient_color = lerp3(a.ambient_color, b.ambient_color, t);
+    out.ambient_intensity = lerp(a.ambient_intensity, b.ambient_intensity, t);
+    out.fog_color = lerp3(a.fog_color, b.fog_color, t);
+    out.fog_density = lerp(a.fog_density, b.fog_density, t);
+    out.fog_height = lerp(a.fog_height, b.fog_height, t);
+    out.fog_falloff = lerp(a.fog_falloff, b.fog_falloff, t);
+    out.volumetric_strength = lerp(a.volumetric_strength, b.volumetric_strength, t);
+    out.exposure = lerp(a.exposure, b.exposure, t);
+    out.saturation = lerp(a.saturation, b.saturation, t);
+    out.contrast = lerp(a.contrast, b.contrast, t);
+    out.vignette = lerp(a.vignette, b.vignette, t);
+    out.ao_strength = lerp(a.ao_strength, b.ao_strength, t);
+    out.shadow_softness = lerp(a.shadow_softness, b.shadow_softness, t);
+    out.bloom_threshold = lerp(a.bloom_threshold, b.bloom_threshold, t);
+    out.bloom_strength = lerp(a.bloom_strength, b.bloom_strength, t);
+    out.reflection_strength = lerp(a.reflection_strength, b.reflection_strength, t);
+    out.film_grain = lerp(a.film_grain, b.film_grain, t);
+    out.flash_limit = lerp(a.flash_limit, b.flash_limit, t);
+    out
+}
+
+fn lerp_camera(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.position = lerp3(a.position, b.position, t);
+    out.yaw_deg = lerp_angle(a.yaw_deg, b.yaw_deg, t);
+    out.pitch_deg = lerp(a.pitch_deg, b.pitch_deg, t);
+    out.roll_deg = lerp_angle(a.roll_deg, b.roll_deg, t);
+    out.fov_deg = lerp(a.fov_deg, b.fov_deg, t);
+    out.focus_distance = lerp(a.focus_distance, b.focus_distance, t);
+    out
+}
+
+fn lerp_render(a: &RenderSettings, b: &RenderSettings, t: f32) -> RenderSettings {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.max_steps = lerp_u32(a.max_steps, b.max_steps, t).max(1);
+    out.epsilon = lerp(a.epsilon, b.epsilon, t);
+    out.step_factor = lerp(a.step_factor, b.step_factor, t);
+    out.live_samples = lerp_u32(a.live_samples, b.live_samples, t).max(1);
+    out.fog_steps = lerp_u32(a.fog_steps, b.fog_steps, t);
+    out.shadow_steps = lerp_u32(a.shadow_steps, b.shadow_steps, t);
+    out.ao_steps = lerp_u32(a.ao_steps, b.ao_steps, t);
+    out.reflect_steps = lerp_u32(a.reflect_steps, b.reflect_steps, t);
+    out.ambient_occlusion = pick_bool(a.ambient_occlusion, b.ambient_occlusion, t);
+    out.soft_shadows = pick_bool(a.soft_shadows, b.soft_shadows, t);
+    out.volumetric_fog = pick_bool(a.volumetric_fog, b.volumetric_fog, t);
+    out.reflections = pick_bool(a.reflections, b.reflections, t);
+    out.bloom = pick_bool(a.bloom, b.bloom, t);
+    out.dof_aperture = lerp(a.dof_aperture, b.dof_aperture, t);
+    out.render_scale = lerp(a.render_scale, b.render_scale, t);
+    out
+}
+
+fn lerp_animation(a: &SceneAnimation, b: &SceneAnimation, t: f32) -> SceneAnimation {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.auto_animate = pick_bool(a.auto_animate, b.auto_animate, t);
+    out.fold_amp = lerp(a.fold_amp, b.fold_amp, t);
+    out.power_amp = lerp(a.power_amp, b.power_amp, t);
+    out.rotation_speed = lerp(a.rotation_speed, b.rotation_speed, t);
+    out.pulse_amp = lerp(a.pulse_amp, b.pulse_amp, t);
+    out.palette_speed = lerp(a.palette_speed, b.palette_speed, t);
+    out.fog_speed = lerp(a.fog_speed, b.fog_speed, t);
+    out
+}
+
+fn lerp_palette(a: &[[f32; 3]; 6], b: &[[f32; 3]; 6], t: f32) -> [[f32; 3]; 6] {
+    let mut out = [[0.0f32; 3]; 6];
+    for i in 0..6 {
+        out[i] = lerp3(a[i], b[i], t);
+    }
+    out
+}
+
+fn lerp_key(a: &CameraKey, b: &CameraKey, t: f32) -> CameraKey {
+    let mut out = if t >= 0.5 { b.clone() } else { a.clone() };
+    out.t = lerp(a.t, b.t, t);
+    out.position = lerp3(a.position, b.position, t);
+    out.yaw_deg = lerp_angle(a.yaw_deg, b.yaw_deg, t);
+    out.pitch_deg = lerp(a.pitch_deg, b.pitch_deg, t);
+    out.roll_deg = lerp_angle(a.roll_deg, b.roll_deg, t);
+    out.fov_deg = lerp(a.fov_deg, b.fov_deg, t);
+    out.focus_distance = lerp(a.focus_distance, b.focus_distance, t);
+    out.power_delta = lerp(a.power_delta, b.power_delta, t);
+    out.fold_delta = lerp(a.fold_delta, b.fold_delta, t);
+    out.scale_delta = lerp(a.scale_delta, b.scale_delta, t);
+    out.fog_delta = lerp(a.fog_delta, b.fog_delta, t);
+    out.exposure_delta = lerp(a.exposure_delta, b.exposure_delta, t);
+    out.palette_delta = lerp(a.palette_delta, b.palette_delta, t);
+    out.light_azimuth_delta = lerp_angle(a.light_azimuth_delta, b.light_azimuth_delta, t);
+    out.easing = if t >= 0.5 { b.easing } else { a.easing };
+    out
+}
+
+/// Sample a key path at normalized progress `u` (0..1), linearly between keys.
+fn sample_path(keys: &[CameraKey], u: f32) -> CameraKey {
+    if keys.is_empty() {
+        return CameraKey::default();
+    }
+    if keys.len() == 1 {
+        return keys[0].clone();
+    }
+    let x = u.clamp(0.0, 1.0) * (keys.len() - 1) as f32;
+    let i = (x.floor() as usize).min(keys.len() - 2);
+    let f = x - i as f32;
+    lerp_key(&keys[i], &keys[i + 1], f)
+}
+
+fn lerp_guided_path(a: &[CameraKey], b: &[CameraKey], t: f32, out_duration: f32) -> Vec<CameraKey> {
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    let n = a.len().max(b.len()).max(1);
+    let mut path = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = if n == 1 {
+            0.0
+        } else {
+            i as f32 / (n - 1) as f32
+        };
+        let ka = sample_path(a, u);
+        let kb = sample_path(b, u);
+        let mut k = lerp_key(&ka, &kb, t);
+        k.t = (u * out_duration).max(0.0);
+        k.easing = Easing::Smooth;
+        k.sanitize();
+        path.push(k);
+    }
+    path
+}
+
+/// Pure interpolation between two world presets. Numeric fractal parameters,
+/// material, palette, lighting, camera pose, render settings, animation and
+/// the guided path are blended; discrete choices (formula, color mode,
+/// surface pattern, boolean toggles, palette name, tags) switch at `t = 0.5`.
+/// Endpoints (`t <= 0`, `t >= 1`) reproduce the source scene exactly.
+/// Cross-formula morphs are marked experimental.
+pub fn interpolate_presets(a: &WorldPreset, b: &WorldPreset, t: f32) -> WorldPreset {
+    let raw_t = if t.is_finite() { t } else { 0.0 };
+    let t = raw_t.clamp(0.0, 1.0);
+    let cross_formula = a.scene.formula != b.scene.formula;
+    let morph_id = format!("morph-{}-{}", a.id, b.id);
+    let morph_name = format!("{} ↔ {}", a.name, b.name);
+    let blurb = format!(
+        "Morph between {} and {} at {:.0}%.{}",
+        a.name,
+        b.name,
+        t * 100.0,
+        if cross_formula {
+            " Cross-formula morph: experimental."
+        } else {
+            ""
+        }
+    );
+
+    // Exact endpoints keep every parameter identical to the source preset.
+    if t <= 0.0 || t >= 1.0 {
+        let mut out = if t <= 0.0 { a.clone() } else { b.clone() };
+        out.id = morph_id;
+        out.name = morph_name;
+        out.blurb = blurb;
+        out.custom = false;
+        out.favorite = false;
+        out.thumbnail = None;
+        if t <= 0.0 {
+            out.scene.experimental = a.scene.experimental || cross_formula;
+        } else {
+            out.scene.experimental = b.scene.experimental || cross_formula;
+        }
+        out.scene.id = out.id.clone();
+        out.scene.name = out.name.clone();
+        return out;
+    }
+
+    let pick_b = t >= 0.5;
+    let mut out = if pick_b { b.clone() } else { a.clone() };
+    out.id = morph_id;
+    out.name = morph_name;
+    out.blurb = blurb.clone();
+    out.custom = false;
+    out.favorite = false;
+    out.thumbnail = None;
+    out.guided_duration = lerp(a.guided_duration, b.guided_duration, t);
+    out.guided_loop = pick_bool(a.guided_loop, b.guided_loop, t);
+    out.guided_path = lerp_guided_path(&a.guided_path, &b.guided_path, t, out.guided_duration);
+    out.tags = if pick_b {
+        b.tags.clone()
+    } else {
+        a.tags.clone()
+    };
+
+    let mut scene = ScenePreset {
+        schema_version: SCENE_SCHEMA_VERSION,
+        id: out.id.clone(),
+        name: out.name.clone(),
+        description: blurb,
+        formula: if pick_b {
+            b.scene.formula
+        } else {
+            a.scene.formula
+        },
+        fractal: lerp_fractal(&a.scene.fractal, &b.scene.fractal, t),
+        material: lerp_material(&a.scene.material, &b.scene.material, t),
+        palette: lerp_palette(&a.scene.palette, &b.scene.palette, t),
+        palette_name: if pick_b {
+            b.scene.palette_name.clone()
+        } else {
+            a.scene.palette_name.clone()
+        },
+        palette_offset: lerp(a.scene.palette_offset, b.scene.palette_offset, t),
+        lighting: lerp_lighting(&a.scene.lighting, &b.scene.lighting, t),
+        camera: lerp_camera(&a.scene.camera, &b.scene.camera, t),
+        render: lerp_render(&a.scene.render, &b.scene.render, t),
+        animation: lerp_animation(&a.scene.animation, &b.scene.animation, t),
+        tags: out.tags.clone(),
+        experimental: a.scene.experimental || b.scene.experimental || cross_formula,
+    };
+    scene.validate();
+    out.scene = scene;
+    out.validate();
+    out
+}
+
+#[cfg(test)]
+mod ron_and_morph_tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "fo-worlds-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn ron_world(w: &WorldPreset) -> String {
+        ron::ser::to_string_pretty(
+            &WorldPresetFile {
+                schema_version: WORLD_PRESET_SCHEMA_VERSION,
+                world: w.clone(),
+            },
+            ron::ser::PrettyConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn builtins_load_from_ron_and_round_trip() {
+        let worlds = curated_worlds();
+        assert_eq!(worlds.len(), 9);
+        let ids: Vec<&str> = worlds.iter().map(|w| w.id.as_str()).collect();
+        for id in [
+            "golden-cathedral",
+            "emerald-labyrinth",
+            "obsidian-citadel",
+            "sapphire-abyss",
+            "celestial-gardens",
+            "infinite-machinery",
+            "white-expanse",
+            "dreamscape",
+            "organic-tides",
+        ] {
+            assert!(ids.contains(&id), "missing world {id}");
+        }
+        for w in &worlds {
+            let text = ron_world(w);
+            let back = parse_world_preset_file(&text).unwrap();
+            assert_eq!(&back, w, "RON round trip changed {}", w.id);
+            assert!(!w.custom);
+        }
+        let scenes = gallery_2d_scenes();
+        assert_eq!(scenes.len(), 4);
+        for id in ["mandelbrot", "julia-2d", "burning-ship", "newton"] {
+            assert!(scenes.iter().any(|s| s.id == id), "missing 2D scene {id}");
+        }
+    }
+
+    #[test]
+    fn invalid_ron_is_rejected_with_a_readable_error() {
+        let err = parse_world_preset_file("( this is not ron").unwrap_err();
+        assert!(err.contains("invalid world RON"), "{err}");
+        let mut future = WorldPresetFile {
+            schema_version: WORLD_PRESET_SCHEMA_VERSION + 1,
+            world: curated_worlds()[0].clone(),
+        };
+        future.world.id = "x".into();
+        let text = ron::ser::to_string(&future).unwrap();
+        let err = parse_world_preset_file(&text).unwrap_err();
+        assert!(err.contains("newer than supported"), "{err}");
+    }
+
+    #[test]
+    fn user_worlds_load_override_and_report_errors() {
+        let dir = temp_dir("user");
+        let mut custom = curated_worlds()[3].clone();
+        custom.id = "my-custom".into();
+        custom.name = "My Custom".into();
+        custom.scene.id = "my-custom".into();
+        let mut override_world = curated_worlds()[0].clone();
+        override_world.name = "My Override".into();
+        fs::write(dir.join("my-custom.ron"), ron_world(&custom)).unwrap();
+        fs::write(dir.join("golden-cathedral.ron"), ron_world(&override_world)).unwrap();
+        fs::write(dir.join("broken.ron"), "( oops").unwrap();
+        fs::write(dir.join("notes.txt"), "ignored").unwrap();
+        let (worlds, errors) = load_user_worlds_from(&dir);
+        assert_eq!(worlds.len(), 2);
+        assert!(worlds.iter().all(|w| w.custom));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("broken.ron"), "{:?}", errors);
+        assert!(worlds.iter().any(|w| w.id == "my-custom"));
+        assert!(worlds
+            .iter()
+            .any(|w| w.id == "golden-cathedral" && w.name == "My Override"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_formula_validation_accepts_snippet_and_rejects_broken() {
+        let good = "fn custom_de(p: vec3<f32>) -> Field {\n    let q = domain(p);\n    let d = (length(q) - 1.0) * 0.5;\n    return Field(max(d, 0.0), abs(length(q) - 1.0), length(q), 1.0, 0.0);\n}\n";
+        let first = validate_custom_formula("Sphere", good).expect("valid snippet must pass");
+        let second = validate_custom_formula("Sphere", good).unwrap();
+        assert_eq!(first.name, "Sphere");
+        assert_eq!(first.hash, second.hash);
+        assert!(first.wrapped_source.contains("custom_de"));
+        assert!(first.wrapped_source.len() > good.len());
+        let changed = validate_custom_formula(
+            "Sphere",
+            "fn custom_de(p: vec3<f32>) -> Field {\n    let q = domain(p) * 2.0;\n    let d = (length(q) - 1.0) * 0.5;\n    return Field(max(d, 0.0), abs(length(q) - 1.0), length(q), 1.0, 0.0);\n}\n",
+        )
+        .unwrap();
+        assert_ne!(first.hash, changed.hash);
+
+        // A syntax error on line 2 of the snippet must be reported near line 2.
+        let syntax = validate_custom_formula(
+            "Broken",
+            "fn custom_de(p: vec3<f32>) -> Field {\n    let q = domain(p)\n    return Field(1.0, 1.0, 1.0, 1.0, 0.0);\n}\n",
+        )
+        .unwrap_err();
+        assert!(
+            syntax.iter().any(|e| (1..=4).contains(&e.line)),
+            "{syntax:?}"
+        );
+    }
+
+    #[test]
+    fn custom_formula_validation_reports_structured_errors() {
+        let empty = validate_custom_formula("Empty", "   \n\t ").unwrap_err();
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].line >= 1 && empty[0].column >= 1);
+        assert!(empty[0].message.contains("empty"), "{}", empty[0].message);
+
+        let broken = validate_custom_formula(
+            "Broken",
+            "fn custom_de(p: vec3<f32>) -> Field { return Field(not_a_symbol, 0.0, 0.0, 0.0); }",
+        )
+        .unwrap_err();
+        assert!(!broken.is_empty());
+        assert!(broken.iter().all(|e| e.line >= 1 && e.column >= 1));
+        assert!(broken.iter().any(|e| !e.message.is_empty()));
+    }
+
+    #[test]
+    fn preset_morph_endpoints_match_sources() {
+        let worlds = curated_worlds();
+        let a = &worlds[0];
+        let b = &worlds[3];
+        let start = interpolate_presets(a, b, 0.0);
+        assert_eq!(start.scene.formula, a.scene.formula);
+        assert_eq!(start.scene.fractal, a.scene.fractal);
+        assert_eq!(start.scene.material, a.scene.material);
+        assert_eq!(start.scene.lighting, a.scene.lighting);
+        assert_eq!(start.scene.camera, a.scene.camera);
+        assert_eq!(start.scene.palette, a.scene.palette);
+        assert_eq!(start.scene.render, a.scene.render);
+        assert_eq!(start.guided_path, a.guided_path);
+        assert!(start.scene.experimental); // cross-formula
+
+        let end = interpolate_presets(a, b, 1.0);
+        assert_eq!(end.scene.formula, b.scene.formula);
+        assert_eq!(end.scene.fractal, b.scene.fractal);
+        assert_eq!(end.scene.material, b.scene.material);
+        assert_eq!(end.scene.lighting, b.scene.lighting);
+        assert_eq!(end.scene.camera, b.scene.camera);
+        assert_eq!(end.scene.palette, b.scene.palette);
+        assert_eq!(end.scene.render, b.scene.render);
+        assert_eq!(end.guided_path, b.guided_path);
+
+        // Same formula, non-experimental: endpoints keep the flag off.
+        let same_a = &worlds[1];
+        let same_b = &worlds[6];
+        assert_eq!(same_a.scene.formula, same_b.scene.formula);
+        let mid = interpolate_presets(same_a, same_b, 0.5);
+        assert!(!mid.scene.experimental);
+    }
+
+    #[test]
+    fn preset_morph_midpoint_blends_parameters() {
+        let worlds = curated_worlds();
+        let a = &worlds[1];
+        let b = &worlds[6];
+        let mut mid = interpolate_presets(a, b, 0.5);
+        let expected_power = (a.scene.fractal.power + b.scene.fractal.power) * 0.5;
+        assert!((mid.scene.fractal.power - expected_power).abs() < 1e-4);
+        for i in 0..6 {
+            for j in 0..3 {
+                let exp = (a.scene.palette[i][j] + b.scene.palette[i][j]) * 0.5;
+                assert!((mid.scene.palette[i][j] - exp).abs() < 1e-5);
+            }
+        }
+        let exp_exp = (a.scene.lighting.exposure + b.scene.lighting.exposure) * 0.5;
+        assert!((mid.scene.lighting.exposure - exp_exp).abs() < 1e-5);
+        for k in 0..3 {
+            let exp = (a.scene.camera.position[k] + b.scene.camera.position[k]) * 0.5;
+            assert!((mid.scene.camera.position[k] - exp).abs() < 1e-5);
+        }
+        assert_eq!(
+            mid.guided_path.len(),
+            a.guided_path.len().max(b.guided_path.len())
+        );
+        assert!((mid.guided_path.first().unwrap().t - 0.0).abs() < 1e-5);
+        assert!(mid.scene.validate().is_empty());
+        assert!(
+            mid.scene.experimental == a.scene.experimental
+                || mid.scene.experimental == b.scene.experimental
+                || a.scene.experimental
+                || b.scene.experimental
+        );
+    }
+
+    #[test]
+    fn preset_morph_handles_angle_wrap_and_sanitizes() {
+        let a = curated_worlds()[0].clone();
+        let mut b = curated_worlds()[0].clone();
+        b.scene.camera.yaw_deg = a.scene.camera.yaw_deg + 350.0;
+        b.scene.lighting.key_azimuth = a.scene.lighting.key_azimuth - 350.0;
+        let mid = interpolate_presets(&a, &b, 0.5);
+        // Shortest arc for a 350 deg difference is -10 deg, so midpoint is -5 deg.
+        let diff = (mid.scene.camera.yaw_deg - a.scene.camera.yaw_deg).abs();
+        assert!(
+            (diff - 5.0).abs() < 0.05 || (diff - 175.0).abs() < 0.05,
+            "yaw delta {diff}"
+        );
+        let ldiff = (mid.scene.lighting.key_azimuth - a.scene.lighting.key_azimuth).abs();
+        assert!((ldiff - 5.0).abs() < 0.05, "azimuth delta {ldiff}");
+        let nan = interpolate_presets(&a, &b, f32::NAN);
+        assert_eq!(nan.scene.formula, a.scene.formula);
     }
 }

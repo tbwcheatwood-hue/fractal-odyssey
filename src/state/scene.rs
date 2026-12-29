@@ -1,4 +1,4 @@
-//! Scene actions, navigation-mode entry, recording, capture jobs and AI glue.
+//! Scene, history, world-loading, bookmark, modal and import/export handlers.
 
 use crate::app::*;
 use crate::model::*;
@@ -51,7 +51,9 @@ impl FractalOdysseyApp {
             }
             self.toast("Mouse captured for direct look. Press F2 or Esc to release.");
         } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                egui::viewport::CursorGrab::None,
+            ));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
         }
     }
@@ -59,10 +61,15 @@ impl FractalOdysseyApp {
     /// Warp the hidden cursor back to the viewport centre so it never reaches
     /// the window edge or hovers over panels during captured look.
     pub(crate) fn recenter_captured_pointer(&mut self, ctx: &egui::Context) {
-        if !self.pointer_lock_confined || self.viewport_rect.width() < 8.0 || self.viewport_rect.height() < 8.0 {
+        if !self.pointer_lock_confined
+            || self.viewport_rect.width() < 8.0
+            || self.viewport_rect.height() < 8.0
+        {
             return;
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(self.viewport_rect.center()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(
+            self.viewport_rect.center(),
+        ));
         self.look_warp_pending = true;
     }
 
@@ -93,10 +100,8 @@ impl FractalOdysseyApp {
         if modal == Modal::Capture {
             self.init_capture_path_default();
         }
-        if modal == Modal::Ai {
-            if self.ai_models.is_empty() && !self.ai_busy {
-                self.ai_fetch_models();
-            }
+        if modal == Modal::Ai && self.ai_models.is_empty() && !self.ai_busy {
+            self.ai_fetch_models();
         }
         self.modal = modal;
         self.typing_last_frame = false;
@@ -149,22 +154,14 @@ impl FractalOdysseyApp {
     // ------------------------------------------------------------------
     pub(crate) fn push_history_now(&mut self) {
         let snap = self.content_view();
-        if self.history.is_empty() {
-            self.history.push((snap, self.base_iterations));
-            self.history_idx = 0;
-            return;
-        }
-        let cur = &self.history[self.history_idx];
-        if cur.0 != snap || cur.1 != self.base_iterations {
-            self.history.truncate(self.history_idx + 1);
-            self.history.push((snap, self.base_iterations));
-            if self.history.len() > 80 {
-                self.history.remove(0);
-            }
-            self.history_idx = self.history.len() - 1;
-        }
+        // `History::record` coalesces equal snapshots and drops the redo branch.
+        // Continuous slider drags call this only after the 650 ms debounce, so
+        // one drag produces one undo step.
+        self.history
+            .record((snap, self.base_iterations), &mut self.history_idx);
         self.last_content = self.content_view();
         self.edit_dirty_since = None;
+        self.sync_runtime_state();
     }
 
     pub(crate) fn record_before_action(&mut self) {
@@ -264,15 +261,24 @@ impl FractalOdysseyApp {
         self.guided_name = self.timeline.name.clone();
         self.slot_a = (self.scene.clone(), self.base_iterations);
         self.slot_b = (self.scene.clone(), self.base_iterations);
-        self.history = vec![(self.content_view(), self.base_iterations)];
-        self.history_idx = 0;
+        self.history.reset(
+            (self.content_view(), self.base_iterations),
+            &mut self.history_idx,
+        );
+        self.preset_morph = None;
+        self.sync_runtime_state();
         self.last_content = self.content_view();
         self.edit_dirty_since = None;
         self.favorite_name = String::new();
         self.favorite_name = String::new();
         self.settings.last_world_id = world.id.clone();
         self.project.last_world_id = world.id.clone();
-        if let Some(entry) = self.project.custom_worlds.iter_mut().find(|w| w.id == world.id) {
+        if let Some(entry) = self
+            .project
+            .custom_worlds
+            .iter_mut()
+            .find(|w| w.id == world.id)
+        {
             // Keep the saved camera updated only when loading? No: saved data is immutable here.
             let _ = entry;
         }
@@ -282,7 +288,9 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn preview_2d_scene(&mut self, index: usize) {
-        let Some(src) = self.two_d_scenes.get(index).cloned() else { return };
+        let Some(src) = self.two_d_scenes.get(index).cloned() else {
+            return;
+        };
         self.record_before_action();
         self.recording = None;
         self.scene = src;
@@ -302,7 +310,9 @@ impl FractalOdysseyApp {
         self.after_action();
         self.modal = Modal::None;
         self.init_capture_path_default();
-        self.toast("2D Gallery open. Drag to pan, use the wheel to zoom, press R to reset the view.");
+        self.toast(
+            "2D Gallery open. Drag to pan, use the wheel to zoom, press R to reset the view.",
+        );
     }
 
     pub(crate) fn set_quality(&mut self, q: QualityPreset) {
@@ -381,11 +391,14 @@ impl FractalOdysseyApp {
             self.toast("Surprise Me generates 3D worlds. Pick a 3D world first.");
             return;
         }
-        let seed = self
-            .random_seed
-            .trim()
-            .parse::<u64>()
-            .unwrap_or_else(|_| now_ms() ^ (short_hash(&self.scene.id).len() as u64) << 32 ^ short_hash(&self.scene.id).as_bytes().iter().fold(0u64, |a, b| a.wrapping_mul(131) ^ *b as u64));
+        let seed = self.random_seed.trim().parse::<u64>().unwrap_or_else(|_| {
+            now_ms()
+                ^ (short_hash(&self.scene.id).len() as u64) << 32
+                ^ short_hash(&self.scene.id)
+                    .as_bytes()
+                    .iter()
+                    .fold(0u64, |a, b| a.wrapping_mul(131) ^ *b as u64)
+        });
         self.record_before_action();
         let mut next = worlds::random_scene(seed, &self.scene, self.random_locks);
         self.base_iterations = next.fractal.iterations;
@@ -406,7 +419,9 @@ impl FractalOdysseyApp {
         self.after_action();
         self.last_content = self.content_view();
         self.init_capture_path_default();
-        self.toast(format!("Reverie generated from seed {seed}. Save it as a favorite if you like it."));
+        self.toast(format!(
+            "Reverie generated from seed {seed}. Save it as a favorite if you like it."
+        ));
     }
 
     pub(crate) fn remove_custom_world(&mut self, id: &str) {
@@ -418,7 +433,11 @@ impl FractalOdysseyApp {
             self.gallery_failed.remove(id);
             self.project_dirty = true;
             if self.active_world_id == id {
-                let first = self.curated.first().map(|w| w.id.clone()).unwrap_or_default();
+                let first = self
+                    .curated
+                    .first()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_default();
                 if !first.is_empty() {
                     self.load_world(&first);
                 }
@@ -433,7 +452,10 @@ impl FractalOdysseyApp {
             self.toast("Stop the flight recording before saving a favorite.");
             return;
         }
-        let mut scene = if self.mode == NavMode::Cinematic && !self.timeline.manual_edit && self.timeline.keys.len() >= 2 {
+        let mut scene = if self.mode == NavMode::Cinematic
+            && !self.timeline.manual_edit
+            && self.timeline.keys.len() >= 2
+        {
             let mut b = self.timeline.scene_base.clone();
             b.camera = self.scene.camera.clone();
             b
@@ -446,12 +468,24 @@ impl FractalOdysseyApp {
         }
         scene.palette_offset = 0.0;
         let stamp = now_ms();
-        let existing_custom_id = if self.scene.id.starts_with("custom-") || self.scene.id.starts_with("reverie-") || self.scene.id.starts_with("blend-") {
-            self.project.custom_worlds.iter().find(|w| w.id == self.scene.id).map(|w| w.id.clone())
+        let existing_custom_id = if self.scene.id.starts_with("custom-")
+            || self.scene.id.starts_with("reverie-")
+            || self.scene.id.starts_with("blend-")
+        {
+            self.project
+                .custom_worlds
+                .iter()
+                .find(|w| w.id == self.scene.id)
+                .map(|w| w.id.clone())
         } else {
             None
         };
-        let id = existing_custom_id.unwrap_or_else(|| format!("custom-{}", short_hash(&format!("{}-{}-{}", self.scene.id, scene.name, stamp))));
+        let id = existing_custom_id.unwrap_or_else(|| {
+            format!(
+                "custom-{}",
+                short_hash(&format!("{}-{}-{}", self.scene.id, scene.name, stamp))
+            )
+        });
         scene.id = id.clone();
         scene.experimental = self.scene.experimental;
         scene.validate();
@@ -509,8 +543,10 @@ impl FractalOdysseyApp {
 
     pub(crate) fn open_blend(&mut self) {
         self.blend_scenes.clear();
-        self.blend_scenes.push(("Slot A".into(), self.slot_a.0.clone()));
-        self.blend_scenes.push(("Slot B".into(), self.slot_b.0.clone()));
+        self.blend_scenes
+            .push(("Slot A".into(), self.slot_a.0.clone()));
+        self.blend_scenes
+            .push(("Slot B".into(), self.slot_b.0.clone()));
         for w in self.curated.iter().chain(self.project.custom_worlds.iter()) {
             if !w.scene.formula.is_2d() {
                 self.blend_scenes.push((w.name.clone(), w.scene.clone()));
@@ -549,7 +585,9 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn apply_blend(&mut self) {
-        let Some(mut out) = self.blend_current() else { return };
+        let Some(mut out) = self.blend_current() else {
+            return;
+        };
         self.base_iterations = out.fractal.iterations.max(2);
         worlds::apply_quality(&mut out, self.settings.quality, self.base_iterations);
         out.validate();
@@ -584,8 +622,15 @@ impl FractalOdysseyApp {
             self.bookmark_name.trim().chars().take(80).collect()
         };
         let mut bm = Bookmark {
-            id: format!("bm-{}", short_hash(&format!("{}-{}-{}", self.active_world_id, name, now_ms()))),
-            world_id: if self.active_world_id.is_empty() { self.scene.id.clone() } else { self.active_world_id.clone() },
+            id: format!(
+                "bm-{}",
+                short_hash(&format!("{}-{}-{}", self.active_world_id, name, now_ms()))
+            ),
+            world_id: if self.active_world_id.is_empty() {
+                self.scene.id.clone()
+            } else {
+                self.active_world_id.clone()
+            },
             name,
             created_ms: now_ms(),
             pose: self.scene.camera.clone(),
@@ -602,19 +647,32 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn goto_bookmark(&mut self, index: usize, ctx: &egui::Context) {
-        let Some(bm) = self.project.bookmarks.get(index).cloned() else { return };
+        let Some(bm) = self.project.bookmarks.get(index).cloned() else {
+            return;
+        };
         let mut pose = bm.pose.clone();
         pose.sanitize();
         if bm.world_id != self.active_world_id {
             if self.find_world(&bm.world_id).is_some() {
                 self.load_world(&bm.world_id);
             } else if bm.world_id.starts_with("2d-") {
-                if let Some(src) = self.two_d_scenes.iter().find(|s| format!("2d-{}", s.id) == bm.world_id).cloned() {
-                    let idx = self.two_d_scenes.iter().position(|s| s.id == src.id).unwrap_or(0);
+                if let Some(src) = self
+                    .two_d_scenes
+                    .iter()
+                    .find(|s| format!("2d-{}", s.id) == bm.world_id)
+                    .cloned()
+                {
+                    let idx = self
+                        .two_d_scenes
+                        .iter()
+                        .position(|s| s.id == src.id)
+                        .unwrap_or(0);
                     self.preview_2d_scene(idx);
                 }
             } else {
-                self.toast("That bookmark's world no longer exists; restored the camera in this scene.");
+                self.toast(
+                    "That bookmark's world no longer exists; restored the camera in this scene.",
+                );
             }
         }
         if self.recording.is_some() {
@@ -655,7 +713,11 @@ impl FractalOdysseyApp {
     }
 
     pub(crate) fn reset_2d_view(&mut self) {
-        let Some(src) = self.two_d_scenes.iter().find(|s| s.formula == self.scene.formula) else {
+        let Some(src) = self
+            .two_d_scenes
+            .iter()
+            .find(|s| s.formula == self.scene.formula)
+        else {
             self.scene.fractal.zoom_2d = 0.0;
             return;
         };
@@ -683,7 +745,10 @@ impl FractalOdysseyApp {
             .precision
             .last_safe_pose
             .clone()
-            .or_else(|| self.find_world(&self.active_world_id).map(|w| w.scene.camera))
+            .or_else(|| {
+                self.find_world(&self.active_world_id)
+                    .map(|w| w.scene.camera)
+            })
             .unwrap_or_else(|| self.world_start_scene.camera.clone());
         let mut pose = pose;
         pose.sanitize();
@@ -750,16 +815,22 @@ impl FractalOdysseyApp {
     // Scene JSON import/export
     // ------------------------------------------------------------------
     pub(crate) fn import_scene_dialog(&mut self) {
-        let picked = rfd::FileDialog::new().add_filter("Fractal Odyssey scene", &["json"]).pick_file();
+        let picked = rfd::FileDialog::new()
+            .add_filter("Fractal Odyssey scene", &["json"])
+            .pick_file();
         let Some(path) = picked else { return };
-        match std::fs::read_to_string(&path).map_err(|e| format!("{e}")).and_then(|t| parse_scene_json(&t)) {
-            Ok(mut imported) => {
+        match storage::load_scene_document(&path) {
+            Ok(doc) => {
+                let mut imported = doc.scene;
                 self.record_before_action();
                 let was_2d = imported.formula.is_2d();
                 let base = imported.fractal.iterations.max(2);
                 imported.palette_offset = 0.0;
                 if imported.id.trim().is_empty() || imported.id == "scene" {
-                    imported.id = format!("imported-{}", short_hash(&format!("{}-{}", imported.name, now_ms())));
+                    imported.id = format!(
+                        "imported-{}",
+                        short_hash(&format!("{}-{}", imported.name, now_ms()))
+                    );
                 }
                 self.scene = imported;
                 self.base_iterations = base;
@@ -777,6 +848,8 @@ impl FractalOdysseyApp {
                 self.guided_keys = self.timeline.keys.clone();
                 self.guided_duration = self.timeline.duration.max(1.0);
                 self.guided_name = self.timeline.name.clone();
+                self.preset_morph = doc.preset_morph;
+                self.custom_formula = doc.custom_formula;
                 self.after_action();
                 self.toast(format!("Imported scene '{}'.", self.scene.name));
             }
@@ -793,11 +866,10 @@ impl FractalOdysseyApp {
         let Some(path) = picked else { return };
         let mut exported = self.scene.clone();
         exported.palette_offset = 0.0;
-        let file = SceneFile::new(&exported);
-        match serde_json::to_string_pretty(&file)
-            .map_err(|e| format!("{e}"))
-            .and_then(|text| storage::write_text_atomic(&path, &text))
-        {
+        let mut doc = crate::state::document::SceneDocument::from_scene(exported);
+        doc.preset_morph = self.preset_morph.clone();
+        doc.custom_formula = self.custom_formula.clone();
+        match storage::save_scene_document(&path, &doc) {
             Ok(()) => self.toast(format!("Scene exported to {}", path.display())),
             Err(e) => self.toast(format!("Export failed: {e}")),
         }

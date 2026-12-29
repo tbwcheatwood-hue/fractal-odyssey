@@ -53,7 +53,13 @@ fn domain(scene: &ScenePreset, p: Vec3) -> Vec3 {
 }
 
 fn socket(d: f32, trap: f32, trap2: f32, iter: f32, aux: f32) -> CpuField {
-    CpuField { d: d.max(0.0), trap, trap2, iter, aux }
+    CpuField {
+        d: d.max(0.0),
+        trap,
+        trap2,
+        iter,
+        aux,
+    }
 }
 
 fn bulb(scene: &ScenePreset, p: Vec3, julia: bool) -> CpuField {
@@ -370,7 +376,12 @@ pub fn local_distance(scene: &ScenePreset, p: Vec3) -> f32 {
 
 /// Distance from the camera to the nearest surface along its forward ray using
 /// the same bounded trace used for picking. Returns `None` if nothing is hit.
-pub fn distance_along_ray(scene: &ScenePreset, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+pub fn distance_along_ray(
+    scene: &ScenePreset,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+) -> Option<f32> {
     let mut t = 0.02f32;
     let eps = (scene.render.epsilon * 1.3).max(0.001);
     for _ in 0..180 {
@@ -477,11 +488,16 @@ pub fn eval_2d(scene: &ScenePreset, cx: f32, cy: f32) -> Cpu2D {
         }
         _ => {}
     }
-    Cpu2D { escaped, smooth_iter: smooth, iterations: count }
+    Cpu2D {
+        escaped,
+        smooth_iter: smooth,
+        iterations: count,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
     use crate::worlds;
 
@@ -499,7 +515,11 @@ mod tests {
                 (4.5, 3.0, -2.0),
             ] {
                 let f = eval_3d(&scene, Vec3::new(x, y, z), false);
-                assert!(f.d.is_finite() && f.d >= 0.0, "{formula:?} produced {:?}", f.d);
+                assert!(
+                    f.d.is_finite() && f.d >= 0.0,
+                    "{formula:?} produced {:?}",
+                    f.d
+                );
                 assert!(f.trap.is_finite());
                 assert!(f.iter <= scene.fractal.iterations as f32 + 0.01);
             }
@@ -547,5 +567,202 @@ mod tests {
         // c=0 is fixed under z^2 - 0.8 + 0.156i, so it must not escape.
         assert!(!eval_2d(&scene, 0.0, 0.0).escaped);
         assert!(eval_2d(&scene, 1.5, 1.5).escaped);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emulated double-float (double-single) CPU reference for deep 2D zoom
+// ---------------------------------------------------------------------------
+
+/// A double-single value `hi + lo` using two f32 numbers. Mirrors the WGSL
+/// helpers in `src/shaders/fractals_2d/common2d.wgsl`, so tests can verify the
+/// precision floor used by the deep-zoom 2D shaders past the plain f32 wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoubleFloat {
+    pub hi: f32,
+    pub lo: f32,
+}
+
+#[allow(clippy::should_implement_trait)]
+impl DoubleFloat {
+    pub fn from_f32(x: f32) -> Self {
+        Self { hi: x, lo: 0.0 }
+    }
+
+    /// Split an f64 into hi + lo f32 parts exactly (for values in normal range).
+    pub fn from_f64(x: f64) -> Self {
+        let hi = x as f32;
+        let lo = (x - hi as f64) as f32;
+
+        Self::quick_two_sum(hi, lo)
+    }
+
+    pub fn to_f64(self) -> f64 {
+        self.hi as f64 + self.lo as f64
+    }
+
+    fn split(a: f32) -> (f32, f32) {
+        let c = 4097.0f32 * a;
+        let hi = c - (c - a);
+        (hi, a - hi)
+    }
+
+    fn two_sum(a: f32, b: f32) -> Self {
+        let s = a + b;
+        let bb = s - a;
+        Self {
+            hi: s,
+            lo: (a - (s - bb)) + (b - bb),
+        }
+    }
+
+    fn quick_two_sum(a: f32, b: f32) -> Self {
+        let s = a + b;
+        Self {
+            hi: s,
+            lo: b - (s - a),
+        }
+    }
+
+    fn two_prod(a: f32, b: f32) -> Self {
+        let p = a * b;
+        let (ah, al) = Self::split(a);
+        let (bh, bl) = Self::split(b);
+        let err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+        Self { hi: p, lo: err }
+    }
+
+    pub fn add(self, other: Self) -> Self {
+        let s = Self::two_sum(self.hi, other.hi);
+        let t = Self::two_sum(self.lo, other.lo);
+        let r = Self::quick_two_sum(s.hi, s.lo + t.hi);
+        Self::quick_two_sum(r.hi, r.lo + t.lo)
+    }
+
+    pub fn sub(self, other: Self) -> Self {
+        self.add(Self {
+            hi: -other.hi,
+            lo: -other.lo,
+        })
+    }
+
+    pub fn mul(self, other: Self) -> Self {
+        let p = Self::two_prod(self.hi, other.hi);
+        let e = self.hi * other.lo + self.lo * other.hi + self.lo * other.lo;
+        Self::quick_two_sum(p.hi, p.lo + e)
+    }
+
+    pub fn abs(self) -> Self {
+        if self.hi < 0.0 || (self.hi == 0.0 && self.lo < 0.0) {
+            Self {
+                hi: -self.hi,
+                lo: -self.lo,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Mandelbrot iteration using double-float arithmetic, for deep-zoom reference
+/// checks. `cx`/`cy` are f64 so tests can place a centre far beyond f32 ulp
+/// resolution and feed exact hi/lo parts to the DS iteration.
+pub fn eval_mandelbrot_deep(cx: f64, cy: f64, iters: u32) -> Cpu2D {
+    let cx = DoubleFloat::from_f64(cx);
+    let cy = DoubleFloat::from_f64(cy);
+    let mut zr = DoubleFloat::from_f32(0.0);
+    let mut zi = DoubleFloat::from_f32(0.0);
+    let bail2 = 256.0f32;
+    let mut escaped = false;
+    let mut smooth = iters as f32;
+    let mut count = 0u32;
+    for i in 0..iters {
+        // z = z^2 + c in double-single.
+        let zr2 = zr.mul(zr);
+        let zi2 = zi.mul(zi);
+        let ri = zr.mul(zi);
+        zr = zr2.sub(zi2).add(cx);
+        zi = ri.add(ri).add(cy);
+        let r2 = zr.hi * zr.hi + zi.hi * zi.hi;
+        if r2 > bail2 {
+            escaped = true;
+            smooth = i as f32 + 1.0 - (r2.max(2.0).log2().max(0.001)).log2();
+            count = i + 1;
+            break;
+        }
+    }
+    Cpu2D {
+        escaped,
+        smooth_iter: smooth,
+        iterations: count,
+    }
+}
+
+#[cfg(test)]
+mod double_float_tests {
+    use super::*;
+
+    fn mandelbrot_f64(cx: f64, cy: f64, iters: u32) -> (bool, u32, f32) {
+        let (mut zr, mut zi) = (0.0f64, 0.0f64);
+        for i in 0..iters {
+            let zr2 = zr * zr - zi * zi + cx;
+            let zi2 = 2.0 * zr * zi + cy;
+            zr = zr2;
+            zi = zi2;
+            let r2 = zr * zr + zi * zi;
+            if r2 > 256.0 {
+                return (true, i + 1, r2 as f32);
+            }
+        }
+        (false, iters, (zr * zr + zi * zi) as f32)
+    }
+
+    #[test]
+    fn double_float_matches_f64_past_single_precision_zoom() {
+        // A point near the seahorse valley at a zoom where plain f32 offsets
+        // (1e-10) are below one ulp of the centre coordinate.
+        let cx = -0.743643887037151;
+        let cy = 0.131825904205330;
+        let delta = 1e-10;
+        for (dx, dy) in [
+            (0.0, 0.0),
+            (delta, 0.0),
+            (0.0, -delta),
+            (-delta, delta),
+            (3.0 * delta, 2.0 * delta),
+        ] {
+            let ds = eval_mandelbrot_deep(cx + dx, cy + dy, 320);
+            let (escaped, count, _) = mandelbrot_f64(cx + dx, cy + dy, 320);
+            assert_eq!(
+                ds.escaped, escaped,
+                "escape mismatch at offset ({dx:e},{dy:e})"
+            );
+            if escaped {
+                assert_eq!(
+                    ds.iterations, count,
+                    "iteration count mismatch at offset ({dx:e},{dy:e})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn double_float_preserves_offsets_smaller_than_f32_ulp() {
+        let base = -0.743643887037151f64;
+        let a = DoubleFloat::from_f64(base);
+        let b = DoubleFloat::from_f64(base + 1e-10);
+        assert_eq!(
+            a.hi as f64, b.hi as f64,
+            "offset is below one f32 ulp at the centre"
+        );
+        let diff = b.sub(a);
+        assert!(
+            (diff.to_f64() - 1e-10).abs() < 1e-16,
+            "double-float diff lost the offset: {}",
+            diff.to_f64()
+        );
+        let sq = DoubleFloat::from_f64(1.0 + 1.0e-9);
+        let product = sq.mul(sq);
+        assert!((product.to_f64() - (1.0f64 + 1e-9).powi(2)).abs() < 1e-15);
     }
 }

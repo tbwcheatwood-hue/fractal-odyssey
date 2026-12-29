@@ -2,6 +2,7 @@ use fractal_odyssey::app::FractalOdysseyApp;
 use fractal_odyssey::export::{self, write_png, ExportControl, ExportDevice};
 use fractal_odyssey::gpu::EffectiveRender;
 use fractal_odyssey::model::{CameraPose, QualityPreset};
+use fractal_odyssey::state::SceneDocument;
 use fractal_odyssey::worlds;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -112,8 +113,14 @@ fn cmd_list_gpus() {
     let smi = export::nvidia_live();
     println!("wgpu adapters (export order):");
     for a in &adapters {
-        let vram = a.vram_hint_mb.map(|m| format!(" · {m} MiB total")).unwrap_or_default();
-        println!("  [{}] {} · {} · {} · {}{}", a.index, a.name, a.backend, a.device_type, a.driver, vram);
+        let vram = a
+            .vram_hint_mb
+            .map(|m| format!(" · {m} MiB total"))
+            .unwrap_or_default();
+        println!(
+            "  [{}] {} · {} · {} · {}{}",
+            a.index, a.name, a.backend, a.device_type, a.driver, vram
+        );
     }
     if smi.is_empty() {
         println!("nvidia-smi telemetry: not available");
@@ -125,7 +132,11 @@ fn cmd_list_gpus() {
     }
 }
 
-fn capture_scene(scene: &mut fractal_odyssey::model::ScenePreset, opts: &CaptureOpts, label: &str) -> Result<(), String> {
+fn capture_scene(
+    scene: &mut fractal_odyssey::model::ScenePreset,
+    opts: &CaptureOpts,
+    label: &str,
+) -> Result<(), String> {
     let out = opts.out.clone().ok_or("Missing --out FILE.png")?;
     let base_iters = scene.fractal.iterations;
     let formula = scene.formula;
@@ -137,7 +148,11 @@ fn capture_scene(scene: &mut fractal_odyssey::model::ScenePreset, opts: &Capture
     }
     let effective = EffectiveRender::from_scene(&world_scene, false, false);
     let pose: CameraPose = world_scene.camera.clone();
-    let time = opts.time.unwrap_or(if world_scene.animation.auto_animate { 1.5 } else { 0.0 });
+    let time = opts.time.unwrap_or(if world_scene.animation.auto_animate {
+        1.5
+    } else {
+        0.0
+    });
     let dev = ExportDevice::new(opts.gpu)?;
     println!("Device [{}]: {}", dev.index, dev.name());
     println!(
@@ -165,7 +180,19 @@ fn capture_scene(scene: &mut fractal_odyssey::model::ScenePreset, opts: &Capture
         opts.supersample,
         &control,
     )?;
-    let bytes = write_png(&out, &img)?;
+    // Embed the full validated scene in PNG metadata so dragged-back files
+    // restore the exact world, camera and render state. Non-PNG outputs keep
+    // the plain encoder path.
+    let is_png = out
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(true);
+    let doc = SceneDocument::from_scene(world_scene.clone());
+    let bytes = if is_png {
+        export::write_png_with_scene(&out, &img, &doc)?
+    } else {
+        write_png(&out, &img)?
+    };
     let elapsed = start.elapsed().as_secs_f32();
     println!("Wrote {} ({bytes} bytes) in {elapsed:.2}s", out.display());
     Ok(())
@@ -175,7 +202,10 @@ fn cmd_capture_world(args: &[String]) -> Result<(), String> {
     let id = args.first().ok_or("Missing world id")?;
     let opts = parse_opts(&args[1..]);
     let mut ws = worlds::curated_worlds();
-    let world = ws.drain(..).find(|w| w.id == *id).ok_or_else(|| format!("Unknown world id '{id}'."))?;
+    let world = ws
+        .drain(..)
+        .find(|w| w.id == *id)
+        .ok_or_else(|| format!("Unknown world id '{id}'."))?;
     let mut scene = world.scene.clone();
     capture_scene(&mut scene, &opts, &world.name)
 }
@@ -184,12 +214,18 @@ fn cmd_capture_2d(args: &[String]) -> Result<(), String> {
     let id = args.first().ok_or("Missing 2D scene id")?;
     let opts = parse_opts(&args[1..]);
     let mut scenes = worlds::gallery_2d_scenes();
-    let mut scene = scenes.drain(..).find(|s| s.id == *id).ok_or_else(|| format!("Unknown 2D id '{id}'."))?;
+    let mut scene = scenes
+        .drain(..)
+        .find(|s| s.id == *id)
+        .ok_or_else(|| format!("Unknown 2D id '{id}'."))?;
     if let Some(t) = opts.time {
         let _ = t;
     }
     let label = scene.name.clone();
-    let opts2 = CaptureOpts { samples: opts.samples.max(8), ..opts };
+    let opts2 = CaptureOpts {
+        samples: opts.samples.max(8),
+        ..opts
+    };
     capture_scene(&mut scene, &opts2, &label)
 }
 
@@ -211,7 +247,9 @@ fn cmd_gallery(args: &[String]) -> Result<(), String> {
             "--out-dir" => out_dir = PathBuf::from(next_value(args, &mut i, "--out-dir")),
             "--width" => opts.width = next_value(args, &mut i, "--width").parse().unwrap_or(1280),
             "--height" => opts.height = next_value(args, &mut i, "--height").parse().unwrap_or(720),
-            "--samples" => opts.samples = next_value(args, &mut i, "--samples").parse().unwrap_or(24),
+            "--samples" => {
+                opts.samples = next_value(args, &mut i, "--samples").parse().unwrap_or(24)
+            }
             "--quality" => opts.quality = parse_quality(&next_value(args, &mut i, "--quality")),
             "--gpu" => opts.gpu = next_value(args, &mut i, "--gpu").parse().unwrap_or(0),
             _ => {}
@@ -233,7 +271,11 @@ fn cmd_gallery(args: &[String]) -> Result<(), String> {
             out: Some(out),
             width: opts.width,
             height: opts.height,
-            samples: if is3d { opts.samples } else { opts.samples.max(12) },
+            samples: if is3d {
+                opts.samples
+            } else {
+                opts.samples.max(12)
+            },
             supersample: opts.supersample,
             quality: opts.quality,
             gpu: opts.gpu,
@@ -250,9 +292,15 @@ fn cmd_gallery(args: &[String]) -> Result<(), String> {
 }
 
 fn load_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?.to_rgba8();
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .to_rgba8();
     let (width, height) = img.dimensions();
-    Some(egui::IconData { rgba: img.into_raw(), width, height })
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn run_gui() -> Result<(), String> {

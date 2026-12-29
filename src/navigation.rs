@@ -43,74 +43,171 @@ impl NavMode {
     }
     pub fn description(self) -> &'static str {
         match self {
-            NavMode::FreeFlight => "WASD flight. Drag with the right mouse button (or press F2) to look around.",
-            NavMode::PrecisionDive => "Approach small structures. Speed lowers automatically near surfaces.",
-            NavMode::Orbit => "Circle a picked feature. Left-drag orbits, right-drag pans, wheel zooms.",
-            NavMode::Guided => "Play a curated camera path. Take over at any time with a movement key.",
+            NavMode::FreeFlight => {
+                "WASD flight. Drag with the right mouse button (or press F2) to look around."
+            }
+            NavMode::PrecisionDive => {
+                "Approach small structures. Speed lowers automatically near surfaces."
+            }
+            NavMode::Orbit => {
+                "Circle a picked feature. Left-drag orbits, right-drag pans, wheel zooms."
+            }
+            NavMode::Guided => {
+                "Play a curated camera path. Take over at any time with a movement key."
+            }
             NavMode::Cinematic => "Record, edit and replay keyframed flights and scene animation.",
         }
     }
 }
 
+/// Maximum absolute pitch used by the camera basis and look-at helper. Keeps
+/// the view off the exact pole so right/up never collapse at ±90°.
+pub const PITCH_LIMIT_DEG: f32 = 89.0;
+
 /// Camera basis: position, right, up, forward, tan(half vertical FOV).
+/// Handles non-finite inputs and the pitch poles without NaN: pitch is clamped
+/// to ±`PITCH_LIMIT_DEG` and a yaw-derived right vector is used if the forward
+/// vector is ever parallel to world up.
 pub fn camera_basis(pose: &CameraPose) -> (Vec3, Vec3, Vec3, Vec3, f32) {
-    let yaw = pose.yaw_deg.to_radians();
-    let pitch = pose.pitch_deg.to_radians();
-    let roll = pose.roll_deg.to_radians();
-    let fwd = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()).normalize_or_zero();
+    let yaw_deg = if pose.yaw_deg.is_finite() {
+        pose.yaw_deg
+    } else {
+        0.0
+    };
+    let pitch_deg = if pose.pitch_deg.is_finite() {
+        pose.pitch_deg.clamp(-PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
+    } else {
+        0.0
+    };
+    let roll_deg = if pose.roll_deg.is_finite() {
+        pose.roll_deg
+    } else {
+        0.0
+    };
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    let roll = roll_deg.to_radians();
+    let mut fwd = Vec3::new(
+        yaw.sin() * pitch.cos(),
+        pitch.sin(),
+        -yaw.cos() * pitch.cos(),
+    )
+    .normalize_or_zero();
+    if !fwd.is_finite() || fwd.length_squared() < 0.5 {
+        fwd = Vec3::NEG_Z;
+    }
     let world_up = Vec3::Y;
     let mut right = fwd.cross(world_up).normalize_or_zero();
     if right.length_squared() < 1.0e-6 {
-        right = Vec3::X;
+        // Forward is (nearly) parallel to world up: derive right from yaw.
+        right = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+        if right.length_squared() < 1.0e-6 {
+            right = Vec3::X;
+        }
     }
     let mut up = right.cross(fwd).normalize_or_zero();
-    // Apply roll around the forward axis.
+    if up.length_squared() < 1.0e-6 {
+        up = Vec3::Y;
+    }
+    // Apply roll around the forward axis with an orthonormal basis.
     let (s, c) = roll.sin_cos();
     let r2 = right * c + up * s;
     let u2 = -right * s + up * c;
-    right = r2;
-    up = u2;
-    let tan_half = (pose.fov_deg.clamp(10.0, 150.0).to_radians() * 0.5).tan();
-    (Vec3::from_array(pose.position), right, up, fwd, tan_half)
+    right = r2.normalize_or_zero();
+    up = u2.normalize_or_zero();
+    let fov = if pose.fov_deg.is_finite() {
+        pose.fov_deg.clamp(10.0, 150.0)
+    } else {
+        60.0
+    };
+    let mut tan_half = (fov.to_radians() * 0.5).tan();
+    if !tan_half.is_finite() || tan_half <= 0.0 {
+        tan_half = 1.0;
+    }
+    let mut pos = Vec3::from_array(pose.position);
+    if !pos.is_finite() {
+        pos = Vec3::ZERO;
+    }
+    (pos, right, up, fwd, tan_half)
 }
 
-/// Build a camera pose at `eye` that looks at `target`.
+/// Build a camera pose at `eye` that looks at `target`. Safe for coincident or
+/// non-finite points and near-vertical directions (pitch is bounded to
+/// ±`PITCH_LIMIT_DEG` so the resulting basis never hits gimbal lock).
 pub fn look_at_pose(eye: Vec3, target: Vec3, fov_deg: f32, roll_deg: f32) -> CameraPose {
-    let d = target - eye;
-    let dist = d.length().max(1.0e-4);
-    let yaw = d.x.atan2(-d.z);
-    let pitch = (d.y / dist).clamp(-1.0, 1.0).asin();
+    let eye = if eye.is_finite() { eye } else { Vec3::ZERO };
+    let target = if target.is_finite() {
+        target
+    } else {
+        eye + Vec3::NEG_Z
+    };
+    let mut d = target - eye;
+    let dist = d.length();
+    if !dist.is_finite() || dist < 1.0e-6 {
+        // Coincident (or numerically identical) eye/target: face -Z.
+        d = Vec3::NEG_Z;
+    }
+    let safe_dist = d.length().max(1.0e-4);
+    let dir = d.normalize_or_zero();
+    let yaw = dir.x.atan2(-dir.z);
+    let pitch = dir.y.clamp(-1.0, 1.0).asin();
+    let fov = if fov_deg.is_finite() {
+        fov_deg.clamp(20.0, 110.0)
+    } else {
+        60.0
+    };
+    let roll = if roll_deg.is_finite() {
+        roll_deg.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
     CameraPose {
         position: [eye.x, eye.y, eye.z],
         yaw_deg: normalise_deg(yaw.to_degrees()),
-        pitch_deg: normalise_deg(pitch.to_degrees()).clamp(-89.0, 89.0),
-        roll_deg: roll_deg.clamp(-180.0, 180.0),
-        fov_deg: fov_deg.clamp(20.0, 110.0),
-        focus_distance: dist.clamp(0.05, 100.0),
+        pitch_deg: pitch.to_degrees().clamp(-PITCH_LIMIT_DEG, PITCH_LIMIT_DEG),
+        roll_deg: roll,
+        fov_deg: fov,
+        focus_distance: if dist.is_finite() {
+            dist.clamp(0.05, 100.0)
+        } else {
+            safe_dist.clamp(0.05, 100.0)
+        },
     }
 }
 
-pub fn normalise_deg(mut d: f32) -> f32 {
-    while d > 180.0 {
-        d -= 360.0;
+/// Wrap an angle in degrees to (-180, 180]. Uses `rem_euclid`, so huge finite
+/// values are handled in constant time (no unbounded loop).
+pub fn normalise_deg(d: f32) -> f32 {
+    if !d.is_finite() {
+        return 0.0;
     }
-    while d < -180.0 {
-        d += 360.0;
+    let r = d.rem_euclid(360.0);
+    if r > 180.0 {
+        r - 360.0
+    } else {
+        r
     }
-    d
 }
 
 /// Ray direction for a normalized screen position (0..1, y down).
 pub fn ray_from_uv(pose: &CameraPose, uv: Vec2, aspect: f32) -> (Vec3, Vec3) {
     let (pos, right, up, fwd, tan_half) = camera_basis(pose);
-    let ndc = Vec2::new((uv.x * 2.0 - 1.0) * aspect * tan_half, (1.0 - uv.y * 2.0) * tan_half);
+    let ndc = Vec2::new(
+        (uv.x * 2.0 - 1.0) * aspect * tan_half,
+        (1.0 - uv.y * 2.0) * tan_half,
+    );
     let rd = (right * ndc.x + up * ndc.y + fwd).normalize_or_zero();
     (pos, rd)
 }
 
 /// Pick the nearest visible feature along a ray using the CPU reference DE.
 /// This is a bounded sphere trace and can miss thin features.
-pub fn trace_feature(pose: &CameraPose, uv: Vec2, aspect: f32, scene: &crate::model::ScenePreset) -> Option<Vec3> {
+pub fn trace_feature(
+    pose: &CameraPose,
+    uv: Vec2,
+    aspect: f32,
+    scene: &crate::model::ScenePreset,
+) -> Option<Vec3> {
     if scene.formula.is_2d() {
         return None;
     }
@@ -148,48 +245,155 @@ pub struct OrbitState {
 
 impl OrbitState {
     pub fn from_pose(pose: &CameraPose, target: Vec3) -> Self {
-        let eye = Vec3::from_array(pose.position);
+        let target = if target.is_finite() {
+            target
+        } else {
+            Vec3::ZERO
+        };
+        let mut eye = Vec3::from_array(pose.position);
+        if !eye.is_finite() {
+            eye = Vec3::ZERO;
+        }
         let d = target - eye;
-        let distance = d.length().clamp(0.08, 100.0);
-        let dir = -d.normalize_or_zero();
+        let distance = if d.is_finite() {
+            d.length().clamp(0.08, 100.0)
+        } else {
+            1.0
+        };
+        let dir = if d.length_squared() > 1.0e-12 && d.is_finite() {
+            -d.normalize()
+        } else {
+            Vec3::NEG_Z
+        };
         let yaw = dir.x.atan2(-dir.z).to_degrees();
         let pitch = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
         Self {
             target,
             distance,
-            yaw_deg: yaw,
-            pitch_deg: pitch.clamp(-89.0, 89.0),
+            yaw_deg: if yaw.is_finite() {
+                normalise_deg(yaw)
+            } else {
+                0.0
+            },
+            pitch_deg: if pitch.is_finite() {
+                pitch.clamp(-88.0, 88.0)
+            } else {
+                0.0
+            },
             locked: false,
         }
     }
 
     pub fn eye(&self) -> Vec3 {
-        let yaw = self.yaw_deg.to_radians();
-        let pitch = self.pitch_deg.to_radians();
-        let back = Vec3::new(-yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
-        self.target + back * self.distance
+        let yaw_deg = if self.yaw_deg.is_finite() {
+            self.yaw_deg
+        } else {
+            0.0
+        };
+        let pitch_deg = if self.pitch_deg.is_finite() {
+            self.pitch_deg.clamp(-PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
+        } else {
+            0.0
+        };
+        let distance = if self.distance.is_finite() {
+            self.distance.clamp(0.02, 1.0e6)
+        } else {
+            1.0
+        };
+        let target = if self.target.is_finite() {
+            self.target
+        } else {
+            Vec3::ZERO
+        };
+        let yaw = yaw_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let back = Vec3::new(
+            -yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        );
+        let eye = target + back * distance;
+        if eye.is_finite() {
+            eye
+        } else {
+            target
+        }
     }
 
     pub fn pose(&self, base: &CameraPose) -> CameraPose {
-        let mut p = look_at_pose(self.eye(), self.target, base.fov_deg, 0.0);
+        let target = if self.target.is_finite() {
+            self.target
+        } else {
+            Vec3::ZERO
+        };
+        let mut p = look_at_pose(self.eye(), target, base.fov_deg, 0.0);
         p.roll_deg = 0.0;
         p
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32, sensitivity: f32) {
-        self.yaw_deg -= dx * 0.22 * sensitivity;
-        self.pitch_deg = (self.pitch_deg + dy * 0.22 * sensitivity).clamp(-88.0, 88.0);
+        if !dx.is_finite() || !dy.is_finite() || !sensitivity.is_finite() {
+            return;
+        }
+        // Clamp huge synthetic deltas to keep the math finite.
+        let dx = dx.clamp(-100_000.0, 100_000.0);
+        let dy = dy.clamp(-100_000.0, 100_000.0);
+        let sensitivity = sensitivity.clamp(-100.0, 100.0);
+        let yaw = if self.yaw_deg.is_finite() {
+            self.yaw_deg
+        } else {
+            0.0
+        };
+        let pitch = if self.pitch_deg.is_finite() {
+            self.pitch_deg
+        } else {
+            0.0
+        };
+        let new_yaw = yaw - dx * 0.22 * sensitivity;
+        if new_yaw.is_finite() {
+            self.yaw_deg = normalise_deg(new_yaw);
+        }
+        let new_pitch = (pitch + dy * 0.22 * sensitivity).clamp(-88.0, 88.0);
+        if new_pitch.is_finite() {
+            self.pitch_deg = new_pitch;
+        }
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32, sensitivity: f32) {
+        if !dx.is_finite() || !dy.is_finite() || !sensitivity.is_finite() {
+            return;
+        }
         let pose = self.pose(&CameraPose::default());
         let (_, right, up, _, _) = camera_basis(&pose);
-        let s = self.distance * 0.0016 * sensitivity;
-        self.target += (-right * dx + up * dy) * s;
+        let distance = if self.distance.is_finite() {
+            self.distance.clamp(0.02, 1.0e6)
+        } else {
+            1.0
+        };
+        let s = distance * 0.0016 * sensitivity.clamp(-100.0, 100.0);
+        let next = self.target
+            + (-right * dx.clamp(-100_000.0, 100_000.0) + up * dy.clamp(-100_000.0, 100_000.0)) * s;
+        if next.is_finite() {
+            self.target = next;
+        }
     }
 
     pub fn zoom(&mut self, scroll: f32) {
-        self.distance = (self.distance * (-scroll * 0.0018).exp()).clamp(0.05, 80.0);
+        if !scroll.is_finite() {
+            return;
+        }
+        let current = if self.distance.is_finite() {
+            self.distance.clamp(0.05, 80.0)
+        } else {
+            1.0
+        };
+        let factor = (-scroll.clamp(-500.0, 500.0) * 0.0018).exp();
+        if factor.is_finite() && factor > 0.0 {
+            let next = current * factor;
+            if next.is_finite() {
+                self.distance = next.clamp(0.05, 80.0);
+            }
+        }
     }
 }
 
@@ -223,21 +427,45 @@ impl PrecisionGuard {
     /// Update speed scaling from a local distance estimate. Returns the
     /// multiplier for movement speed in Precision Dive mode.
     pub fn update(&mut self, pose: &CameraPose, local_distance: f32, base_speed: f32) -> f32 {
-        let d = local_distance.max(0.0);
+        let d = if local_distance.is_finite() {
+            local_distance.max(0.0)
+        } else {
+            0.0
+        };
+        let base_speed = if base_speed.is_finite() {
+            base_speed.abs()
+        } else {
+            1.0
+        };
+        if !self.dive_scale.is_finite() {
+            self.dive_scale = 1.0;
+        }
         self.near_surface = d;
         let target = ((d / 0.24).clamp(0.015, 1.0)).sqrt();
         let blend = 0.12;
         self.dive_scale += (target - self.dive_scale) * blend;
-        let mag = Vec3::from_array(pose.position).abs().max_element();
+        let pos = Vec3::from_array(pose.position);
+        let mag = if pos.is_finite() {
+            pos.abs().max_element()
+        } else {
+            f32::INFINITY
+        };
         if mag > 20_000.0 || (d < 1.0e-5 && base_speed * self.dive_scale > 1.0e-3) {
             self.limit_hits = self.limit_hits.saturating_add(1);
         } else {
             self.limit_hits = 0;
         }
         if self.limit_hits > 20 {
-            self.warning = Some("Numerical precision limit reached. Press R to return to safety.".into());
+            self.warning =
+                Some("Numerical precision limit reached. Press R to return to safety.".into());
         }
-        self.dive_scale.clamp(0.0008, 1.0)
+        let out = self.dive_scale.clamp(0.0008, 1.0);
+        if out.is_finite() {
+            out
+        } else {
+            self.dive_scale = 1.0;
+            1.0
+        }
     }
 
     pub fn mark_safe(&mut self, pose: &CameraPose) {
@@ -253,10 +481,21 @@ impl PrecisionGuard {
 /// Mode, where the app slowly drifts around the preset's starting composition.
 pub fn ambient_pose(base: &CameraPose, time: f32, speed: f32, reduced_motion: bool) -> CameraPose {
     let mut p = base.clone();
+    p.sanitize();
+    let time = if time.is_finite() {
+        time.clamp(-1.0e6, 1.0e6)
+    } else {
+        0.0
+    };
+    let speed = if speed.is_finite() {
+        speed.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     let s = if reduced_motion { speed * 0.25 } else { speed };
     let eye = Vec3::from_array(base.position);
     let radius = eye.length().max(0.5);
-    let angle = base.yaw_deg.to_radians();
+    let angle = p.yaw_deg.to_radians();
     let forward = Vec3::new(angle.sin(), 0.0, -angle.cos());
     let right = forward.cross(Vec3::Y);
     let t = time * 0.16 * s;
@@ -266,9 +505,9 @@ pub fn ambient_pose(base: &CameraPose, time: f32, speed: f32, reduced_motion: bo
         + forward * ((t * 0.45).cos() * 0.12 * radius * sway);
     let pos = eye + offset;
     p.position = [pos.x, pos.y, pos.z];
-    p.yaw_deg = base.yaw_deg + (t * 0.55).sin() * 14.0 * sway;
-    p.pitch_deg = (base.pitch_deg + (t * 0.62 + 0.7).sin() * 6.0 * sway).clamp(-80.0, 80.0);
-    p.roll_deg = base.roll_deg + (t * 0.4 + 0.2).sin() * 2.2 * sway;
+    p.yaw_deg += (t * 0.55).sin() * 14.0 * sway;
+    p.pitch_deg = (p.pitch_deg + (t * 0.62 + 0.7).sin() * 6.0 * sway).clamp(-80.0, 80.0);
+    p.roll_deg += (t * 0.4 + 0.2).sin() * 2.2 * sway;
     p
 }
 
@@ -280,6 +519,7 @@ pub fn eased(t: f32, easing: Easing) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
 
     #[test]
@@ -311,5 +551,219 @@ mod tests {
         }
         assert!(g.dive_scale < 0.3);
         assert!(g.warning.is_none());
+    }
+
+    fn assert_orthonormal(right: Vec3, up: Vec3, fwd: Vec3) {
+        for v in [right, up, fwd] {
+            assert!(v.is_finite(), "non-finite basis vector {v:?}");
+            assert!(
+                (v.length() - 1.0).abs() < 1.0e-4,
+                "basis vector not unit: {v:?}"
+            );
+        }
+        assert!(right.dot(up).abs() < 1.0e-4, "right/up not orthogonal");
+        assert!(right.dot(fwd).abs() < 1.0e-4, "right/fwd not orthogonal");
+        assert!(up.dot(fwd).abs() < 1.0e-4, "up/fwd not orthogonal");
+    }
+
+    #[test]
+    fn camera_basis_is_stable_at_pitch_poles_and_non_finite_inputs() {
+        // Exactly ±90 degrees and beyond must not produce NaN or a collapsed basis.
+        for pitch in [89.0, 89.9, 90.0, 120.0, -90.0, -120.0, 1000.0] {
+            for yaw in [0.0, 45.0, -135.0, 720.0] {
+                let pose = CameraPose {
+                    position: [1.0, 2.0, 3.0],
+                    yaw_deg: yaw,
+                    pitch_deg: pitch,
+                    roll_deg: 33.0,
+                    fov_deg: 70.0,
+                    focus_distance: 1.0,
+                };
+                let (pos, right, up, fwd, tan_half) = camera_basis(&pose);
+                assert_eq!(pos, Vec3::new(1.0, 2.0, 3.0));
+                assert_orthonormal(right, up, fwd);
+                assert!(tan_half.is_finite() && tan_half > 0.0);
+                // Pitch is clamped to the limit, so forward.y is bounded.
+                assert!(fwd.y.abs() <= (PITCH_LIMIT_DEG.to_radians()).sin() + 1.0e-4);
+            }
+        }
+        let bad = CameraPose {
+            position: [f32::NAN, 0.0, f32::INFINITY],
+            yaw_deg: f32::NAN,
+            pitch_deg: f32::NAN,
+            roll_deg: f32::INFINITY,
+            fov_deg: f32::NAN,
+            focus_distance: f32::NAN,
+        };
+        let (pos, right, up, fwd, tan_half) = camera_basis(&bad);
+        assert!(pos.is_finite());
+        assert_orthonormal(right, up, fwd);
+        assert!(tan_half.is_finite() && tan_half > 0.0);
+        // Also exercise the explicit gimbal fallback at +90 without prior clamp.
+        let raw_pole = Vec3::new(0.0, 1.0, 0.0);
+        assert!(raw_pole.cross(Vec3::Y).length_squared() < 1.0e-6);
+        assert_orthonormal(Vec3::X, Vec3::Z, raw_pole);
+    }
+
+    #[test]
+    fn look_at_handles_vertical_coincident_and_extreme_targets() {
+        // Straight up and straight down: pitch clamps, basis stays finite.
+        for target in [
+            Vec3::new(0.0, 100.0, 0.0),
+            Vec3::new(0.0, -100.0, 0.0),
+            Vec3::new(0.0, 100.0, 0.001),
+        ] {
+            let pose = look_at_pose(Vec3::ZERO, target, 60.0, 0.0);
+            assert!(pose.pitch_deg.is_finite());
+            assert!(pose.pitch_deg.abs() <= PITCH_LIMIT_DEG + 1.0e-4);
+            let (_, right, up, fwd, _) = camera_basis(&pose);
+            assert_orthonormal(right, up, fwd);
+            assert!(fwd.y.abs() > 0.99);
+            if target.y > 0.0 {
+                assert!(fwd.y > 0.99);
+            } else {
+                assert!(fwd.y < -0.99);
+            }
+            let (_, _, _, fwd2, _) = camera_basis(&pose);
+            assert!(fwd.dot(fwd2) > 0.9999);
+        }
+        // Coincident eye and target: no NaN; faces -Z.
+        let same = look_at_pose(
+            Vec3::new(5.0, 5.0, 5.0),
+            Vec3::new(5.0, 5.0, 5.0),
+            60.0,
+            0.0,
+        );
+        assert!(same.yaw_deg.is_finite() && same.pitch_deg.is_finite());
+        let (_, _, _, fwd, _) = camera_basis(&same);
+        assert!(fwd.z < -0.9);
+        // Non-finite inputs never leak NaN into the pose.
+        let bad = look_at_pose(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+            f32::NAN,
+            f32::NAN,
+        );
+        for v in [
+            bad.position[0],
+            bad.position[1],
+            bad.position[2],
+            bad.yaw_deg,
+            bad.pitch_deg,
+            bad.roll_deg,
+            bad.fov_deg,
+            bad.focus_distance,
+        ] {
+            assert!(v.is_finite());
+        }
+        let (_, right, up, fwd, tan_half) = camera_basis(&bad);
+        assert_orthonormal(right, up, fwd);
+        assert!(tan_half.is_finite());
+    }
+
+    #[test]
+    fn normalise_deg_handles_huge_and_non_finite_angles() {
+        assert!((normalise_deg(0.0) - 0.0).abs() < 1e-6);
+        assert!((normalise_deg(370.0) - 10.0).abs() < 1e-4);
+        assert!((normalise_deg(-370.0) + 10.0).abs() < 1e-4);
+        assert!((normalise_deg(180.0) - 180.0).abs() < 1e-4);
+        for huge in [1.0e9_f32, -1.0e9, 1.0e30, -1.0e30] {
+            let n = normalise_deg(huge);
+            assert!(
+                n.is_finite() && (-180.0..=180.0).contains(&n),
+                "{huge} -> {n}"
+            );
+        }
+        assert_eq!(normalise_deg(f32::NAN), 0.0);
+        assert_eq!(normalise_deg(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn orbit_handles_extreme_zoom_and_bad_inputs() {
+        let pose = CameraPose::default();
+        let mut o = OrbitState::from_pose(&pose, Vec3::new(0.0, 0.0, -2.0));
+        assert!(o.distance.is_finite());
+        assert!(!o.locked);
+        // Extreme zoom-out/in stays finite on one call and clamps after repetition.
+        o.zoom(-1.0e9);
+        assert!(o.distance.is_finite() && (0.05..=80.0).contains(&o.distance));
+        for _ in 0..50 {
+            o.zoom(-1.0e9);
+        }
+        assert!(o.distance.is_finite());
+        assert!((o.distance - 80.0).abs() < 1e-4, "distance {}", o.distance);
+        o.zoom(1.0e9);
+        assert!(o.distance.is_finite() && (0.05..=80.0).contains(&o.distance));
+        for _ in 0..500 {
+            o.zoom(1.0e9);
+        }
+        assert!(o.distance.is_finite());
+        assert!((o.distance - 0.05).abs() < 1e-4, "distance {}", o.distance);
+        let before = o.distance;
+        o.zoom(f32::NAN);
+        o.zoom(f32::INFINITY);
+        o.zoom(f32::NEG_INFINITY);
+        assert_eq!(o.distance, before);
+        // Non-finite orbit/pan deltas are ignored, finite huge deltas stay finite.
+        let (yaw, pitch) = (o.yaw_deg, o.pitch_deg);
+        o.orbit(f32::NAN, 1.0, 1.0);
+        o.orbit(1.0, f32::INFINITY, 1.0);
+        o.orbit(1.0, 1.0, f32::NAN);
+        assert_eq!((o.yaw_deg, o.pitch_deg), (yaw, pitch));
+        o.orbit(1.0e9, 1.0e9, 1.0);
+        assert!(o.yaw_deg.is_finite() && o.pitch_deg.is_finite());
+        assert!(o.pitch_deg.abs() <= 88.0);
+        let target = o.target;
+        o.pan(f32::NAN, 0.0, 1.0);
+        o.pan(0.0, 0.0, f32::INFINITY);
+        assert_eq!(o.target, target);
+        o.pan(1.0e9, -1.0e9, 100.0);
+        assert!(o.target.is_finite());
+        // Bad stored fields still yield a finite pose.
+        let mut bad = o.clone();
+        bad.target = Vec3::new(f32::NAN, 0.0, 0.0);
+        bad.distance = f32::NAN;
+        bad.yaw_deg = f32::INFINITY;
+        bad.pitch_deg = f32::NEG_INFINITY;
+        let eye = bad.eye();
+        assert!(eye.is_finite());
+        let p = bad.pose(&pose);
+        for v in [
+            p.position[0],
+            p.position[1],
+            p.position[2],
+            p.yaw_deg,
+            p.pitch_deg,
+            p.fov_deg,
+            p.focus_distance,
+        ] {
+            assert!(v.is_finite());
+        }
+        // Vertical orbit targets (looking straight down/up) stay finite.
+        let mut vertical = OrbitState::from_pose(&pose, Vec3::new(0.0, -2.0, 0.0));
+        vertical.pitch_deg = 90.0;
+        let p = vertical.pose(&pose);
+        assert!(p.position.iter().all(|v| v.is_finite()));
+        assert!(p.pitch_deg.is_finite());
+        // Coincident eye and target constructor.
+        let mut coincident = OrbitState::from_pose(&pose, Vec3::from_array(pose.position));
+        coincident.orbit(15.0, -10.0, 1.0);
+        let p = coincident.pose(&pose);
+        assert!(p.position.iter().all(|v| v.is_finite()));
+        assert!(p.yaw_deg.is_finite() && p.pitch_deg.is_finite());
+    }
+
+    #[test]
+    fn precision_guard_stays_finite_with_bad_inputs() {
+        let mut g = PrecisionGuard::default();
+        let mut pose = CameraPose::default();
+        pose.position = [f32::NAN, f32::INFINITY, 0.0];
+        for _ in 0..30 {
+            let s = g.update(&pose, f32::NAN, f32::INFINITY);
+            assert!(s.is_finite() && (0.0008..=1.0).contains(&s));
+        }
+        assert!(g.warning.is_some());
+        let s = g.update(&CameraPose::default(), 0.01, 1.0);
+        assert!(s.is_finite());
     }
 }

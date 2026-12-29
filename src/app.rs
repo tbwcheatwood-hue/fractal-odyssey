@@ -6,6 +6,9 @@ use crate::export::{self, AdapterSummary, ExportControl, ExportDevice, ExportRen
 use crate::gpu::{EffectiveRender, GpuUniforms, LiveRenderer, PostUniform};
 use crate::model::*;
 use crate::navigation::{NavMode, OrbitState, PrecisionGuard};
+use crate::state::document::{CustomFormulaRef, PresetMorph};
+use crate::state::history::History;
+use crate::state::runtime::RuntimeState;
 use crate::storage;
 use crate::worlds::{self, RandomLocks};
 use eframe::egui;
@@ -19,9 +22,11 @@ use std::time::{Duration, Instant};
 /// Winit chooses Wayland on Linux when WAYLAND_DISPLAY or WAYLAND_SOCKET is
 /// set (not empty), and X11 otherwise. Used only to pick the cursor grab mode.
 fn wayland_display_present() -> bool {
-    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .iter()
-        .any(|key| std::env::var_os(key).map(|v| !v.is_empty()).unwrap_or(false))
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|key| {
+        std::env::var_os(key)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    })
 }
 
 pub(crate) const DISPLAY_FONT: &str = "display";
@@ -62,6 +67,7 @@ pub(crate) enum AiWorkerKind {
     Proposal,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AiResult {
     Models(Result<Vec<String>, String>),
     Proposal(Result<AiProposal, String>),
@@ -107,12 +113,24 @@ impl ThumbWorker {
                 let result = renderer
                     .as_mut()
                     .unwrap()
-                    .render_image(&scene, &effective, &job.pose, job.time, 640, 360, 10, 1, &control, &mut |_, _| {})
+                    .render_image(
+                        &scene,
+                        &effective,
+                        &job.pose,
+                        job.time,
+                        640,
+                        360,
+                        10,
+                        1,
+                        &control,
+                        &mut |_, _| {},
+                    )
                     .and_then(|img| {
                         if let Some(parent) = job.path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
-                        img.save(&job.path).map_err(|e| format!("Could not save thumbnail: {e}"))
+                        img.save(&job.path)
+                            .map_err(|e| format!("Could not save thumbnail: {e}"))
                     });
                 let _ = done_tx.send((job.id, job.path.clone(), result));
             }
@@ -192,7 +210,7 @@ pub struct FractalOdysseyApp {
     pub(crate) base_iterations: u32,
     pub(crate) world_start_scene: ScenePreset,
     pub(crate) world_start_iterations: u32,
-    pub(crate) history: Vec<(ScenePreset, u32)>,
+    pub(crate) history: History<(ScenePreset, u32)>,
     pub(crate) history_idx: usize,
     pub(crate) last_content: ScenePreset,
     pub(crate) edit_dirty_since: Option<Instant>,
@@ -296,6 +314,18 @@ pub struct FractalOdysseyApp {
     pub(crate) ai_proposal: Option<AiProposal>,
     pub(crate) ai_undo: Option<(ScenePreset, u32)>,
     pub(crate) ai_last_note: String,
+    /// Optional API key for non-local or authenticated local endpoints (sent as Bearer).
+    pub(crate) ai_api_key: String,
+    /// HTTP timeout in seconds for AI requests.
+    pub(crate) ai_timeout_s: u64,
+    /// When true, VLM mode attaches a downscaled viewport image to the chat message.
+    pub(crate) ai_vlm: bool,
+    /// True while waiting to request a viewport screenshot for VLM feedback.
+    pub(crate) ai_vision_requested: bool,
+    /// True after a screenshot request was sent and before its event arrives.
+    pub(crate) ai_vision_waiting: bool,
+    /// Frame counter for the VLM screenshot timeout.
+    pub(crate) ai_vision_frames: u32,
     pub(crate) ai_tx: Sender<AiResult>,
     pub(crate) ai_rx: Receiver<AiResult>,
 
@@ -324,6 +354,13 @@ pub struct FractalOdysseyApp {
     pub(crate) toast_msg: Option<(String, Instant)>,
     pub(crate) last_blocked_toast: Instant,
     pub(crate) last_autosave_error: Option<String>,
+
+    // ------------------------- shared document metadata ------------------
+    pub(crate) preset_morph: Option<PresetMorph>,
+    pub(crate) custom_formula: Option<CustomFormulaRef>,
+    /// Non-serializable input/UI state. Mirrored with the legacy fields above
+    /// for now; the UI wave switches reads to this struct.
+    pub(crate) runtime: RuntimeState,
 }
 
 impl FractalOdysseyApp {
@@ -352,16 +389,28 @@ impl FractalOdysseyApp {
             pipeline_bytes.as_deref(),
         );
         live.sample_index = 0;
-        render_state.renderer.write().callback_resources.insert(live);
+        render_state
+            .renderer
+            .write()
+            .callback_resources
+            .insert(live);
         let gpu_primary_line = format!(
             "{} · {:?} · {}",
             adapter_info.name,
             adapter_info.backend,
-            if adapter_info.driver_info.is_empty() { "wgpu".to_string() } else { adapter_info.driver_info.clone() }
+            if adapter_info.driver_info.is_empty() {
+                "wgpu".to_string()
+            } else {
+                adapter_info.driver_info.clone()
+            }
         );
         let gpu_primary_info = format!(
             "Primary viewport: {} · backend {:?} · type {:?} · driver {} {}",
-            adapter_info.name, adapter_info.backend, adapter_info.device_type, adapter_info.driver, adapter_info.driver_info
+            adapter_info.name,
+            adapter_info.backend,
+            adapter_info.device_type,
+            adapter_info.driver,
+            adapter_info.driver_info
         );
 
         let known_adapters = export::list_adapters();
@@ -382,7 +431,7 @@ impl FractalOdysseyApp {
             base_iterations: 12,
             world_start_scene: placeholder_scene.clone(),
             world_start_iterations: 12,
-            history: vec![(placeholder_scene.clone(), 12)],
+            history: History::from_vec(vec![(placeholder_scene.clone(), 12)]),
             history_idx: 0,
             last_content: placeholder_scene.clone(),
             edit_dirty_since: None,
@@ -462,6 +511,12 @@ impl FractalOdysseyApp {
             ai_proposal: None,
             ai_undo: None,
             ai_last_note: String::new(),
+            ai_api_key: String::new(),
+            ai_timeout_s: 60,
+            ai_vlm: false,
+            ai_vision_requested: false,
+            ai_vision_waiting: false,
+            ai_vision_frames: 0,
             ai_tx,
             ai_rx,
             anim_time: 0.0,
@@ -472,7 +527,10 @@ impl FractalOdysseyApp {
             adapt_scale: 1.0,
             adapt_checked: now,
             last_live: None,
-            viewport_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0)),
+            viewport_rect: egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            ),
             viewport_px: [1280, 720],
             gpu_primary_line,
             gpu_primary_info,
@@ -486,6 +544,12 @@ impl FractalOdysseyApp {
             toast_msg: None,
             last_blocked_toast: now - Duration::from_secs(30),
             last_autosave_error: None,
+            preset_morph: None,
+            custom_formula: None,
+            runtime: RuntimeState {
+                pointer_lock_confined: !wayland_display_present(),
+                ..RuntimeState::default()
+            },
         };
 
         // Restore previous working scene, or load a curated world on first run.
@@ -493,12 +557,21 @@ impl FractalOdysseyApp {
             let fixes2 = scene.validate();
             app.scene = scene;
             app.base_iterations = app.scene.fractal.iterations;
-            let wid = if !project.last_world_id.is_empty() { project.last_world_id.clone() } else { app.scene.id.clone() };
+            let wid = if !project.last_world_id.is_empty() {
+                project.last_world_id.clone()
+            } else {
+                app.scene.id.clone()
+            };
             app.active_world_id = wid.clone();
-            app.world_start_scene = app.find_world(&wid).map(|w| w.scene).unwrap_or_else(|| app.scene.clone());
+            app.world_start_scene = app
+                .find_world(&wid)
+                .map(|w| w.scene)
+                .unwrap_or_else(|| app.scene.clone());
             app.world_start_iterations = app.world_start_scene.fractal.iterations;
-            app.history = vec![(app.content_view(), app.base_iterations)];
-            app.history_idx = 0;
+            app.history.reset(
+                (app.content_view(), app.base_iterations),
+                &mut app.history_idx,
+            );
             app.last_content = app.content_view();
             app.timeline = app.timeline_for_scene(&app.scene);
             app.guided_keys = app.guided_keys_for_active();
@@ -511,7 +584,10 @@ impl FractalOdysseyApp {
             app.project = project;
             app.project.settings = app.settings.clone();
         } else {
-            let preferred = [project.last_world_id.clone(), settings.last_world_id.clone()];
+            let preferred = [
+                project.last_world_id.clone(),
+                settings.last_world_id.clone(),
+            ];
             let first = app
                 .curated
                 .first()
@@ -550,7 +626,11 @@ impl FractalOdysseyApp {
 
     pub(crate) fn orbit_target_default(&self) -> Vec3 {
         if self.scene.formula == FormulaId::Julia3D {
-            Vec3::new(self.scene.fractal.offset[0] * 0.3, self.scene.fractal.offset[1] * 0.3, self.scene.fractal.offset[2] * 0.3)
+            Vec3::new(
+                self.scene.fractal.offset[0] * 0.3,
+                self.scene.fractal.offset[1] * 0.3,
+                self.scene.fractal.offset[2] * 0.3,
+            )
         } else {
             Vec3::ZERO
         }
@@ -576,12 +656,19 @@ impl FractalOdysseyApp {
         self.curated
             .iter()
             .map(|w| (w.id.clone(), w.name.clone(), false))
-            .chain(self.project.custom_worlds.iter().map(|w| (w.id.clone(), w.name.clone(), true)))
+            .chain(
+                self.project
+                    .custom_worlds
+                    .iter()
+                    .map(|w| (w.id.clone(), w.name.clone(), true)),
+            )
             .collect()
     }
 
     pub(crate) fn active_world_name(&self) -> String {
-        self.find_world(&self.active_world_id).map(|w| w.name).unwrap_or_else(|| self.scene.name.clone())
+        self.find_world(&self.active_world_id)
+            .map(|w| w.name)
+            .unwrap_or_else(|| self.scene.name.clone())
     }
 
     pub(crate) fn toast(&mut self, msg: impl Into<String>) {
@@ -591,7 +678,10 @@ impl FractalOdysseyApp {
     pub(crate) fn timeline_for_scene(&self, scene: &ScenePreset) -> TimelineState {
         // Prefer the active world's curated guided path when the scene matches it.
         if let Some(w) = self.find_world(&self.active_world_id) {
-            if w.scene.formula == scene.formula && !w.guided_path.is_empty() && !scene.formula.is_2d() {
+            if w.scene.formula == scene.formula
+                && !w.guided_path.is_empty()
+                && !scene.formula.is_2d()
+            {
                 let mut t = TimelineState::empty(scene);
                 t.keys = w.guided_path.clone();
                 t.duration = w.guided_duration.max(1.0);
@@ -624,10 +714,13 @@ impl FractalOdysseyApp {
     pub(crate) fn deapply_eval(scene: &mut ScenePreset, eval: &EvaluatedKey) {
         scene.fractal.power = (scene.fractal.power - eval.power_delta).clamp(2.0, 16.0);
         scene.fractal.fold = (scene.fractal.fold - eval.fold_delta).clamp(0.05, 3.0);
-        scene.fractal.scale = (scene.fractal.scale / (1.0 + eval.scale_delta).max(0.2)).clamp(0.5, 4.0);
-        scene.lighting.fog_density = (scene.lighting.fog_density / (1.0 + eval.fog_delta).max(0.2)).clamp(0.0, 1.0);
+        scene.fractal.scale =
+            (scene.fractal.scale / (1.0 + eval.scale_delta).max(0.2)).clamp(0.5, 4.0);
+        scene.lighting.fog_density =
+            (scene.lighting.fog_density / (1.0 + eval.fog_delta).max(0.2)).clamp(0.0, 1.0);
         scene.lighting.exposure = (scene.lighting.exposure - eval.exposure_delta).clamp(0.1, 5.0);
-        scene.lighting.key_azimuth = wrap_deg(scene.lighting.key_azimuth - eval.light_azimuth_delta, 0.0);
+        scene.lighting.key_azimuth =
+            wrap_deg(scene.lighting.key_azimuth - eval.light_azimuth_delta, 0.0);
         scene.palette_offset = 0.0;
     }
 

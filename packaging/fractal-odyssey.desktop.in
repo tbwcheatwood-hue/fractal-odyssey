@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=FRACTAL ODYSSEY — Infinite Worlds
+Name[en]=FRACTAL ODYSSEY — Infinite Worlds
+GenericName=3D Fractal Flight
+Comment=Fly through real-time GPU-raymarched fractal worlds
+Exec=@BIN@
+Icon=fractal-odyssey
+Terminal=false
+Categories=Graphics;3DGraphics;
+Keywords=fractal;mandelbulb;mandelbox;raymarching;3d;generative;art;
+StartupNotify=true
+StartupWMClass=fractal-odyssey

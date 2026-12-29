@@ -1,0 +1,855 @@
+//! Runtime glue: capture jobs, thumbnails, AI worker channel, saving, live
+//! renderer uniforms and the eframe update loop.
+
+use crate::ai::{self, AiProvider, AiRequest, AiTask};
+use crate::app::*;
+use crate::export::{self, ExportControl, ExportRequest};
+use crate::gpu::{EffectiveRender, LiveRenderer, PostUniform, ViewportRequest, FLAG_AO, FLAG_REFLECTIONS, FLAG_SOFT_SHADOWS, FLAG_VOLUMETRIC};
+use crate::model::*;
+use crate::navigation::NavMode;
+use crate::storage;
+use crate::worlds;
+use eframe::egui;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+impl FractalOdysseyApp {
+    // ------------------------------------------------------------------
+    // Saving and renderer stats
+    // ------------------------------------------------------------------
+    pub(crate) fn save_project_now(&mut self) {
+        self.settings.capture_resolution = [self.cap_width, self.cap_height];
+        self.settings.capture_samples = self.cap_samples;
+        self.settings.capture_supersample = self.cap_ss;
+        self.settings.capture_fps = self.cap_fps;
+        self.settings.capture_duration = self.cap_duration;
+        self.settings.validate();
+        self.project.settings = self.settings.clone();
+        self.project.last_world_id = self.active_world_id.clone();
+        self.project.last_scene = Some(self.ambient_base.clone().unwrap_or_else(|| self.scene.clone()));
+        if self.recording.is_some() {
+            self.project_dirty = true;
+            return;
+        }
+        match storage::save_project(&self.project) {
+            Ok(_) => {
+                self.project_dirty = false;
+                self.last_save = Instant::now();
+                self.last_autosave_error = None;
+            }
+            Err(e) => {
+                if self.last_autosave_error.as_deref() != Some(e.as_str()) {
+                    self.last_autosave_error = Some(e.clone());
+                    self.toast(format!("Could not save the project: {e}"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_renderer_stats(&mut self, frame: &eframe::Frame, force_cache: bool) {
+        let Some(rs) = frame.wgpu_render_state() else { return };
+        let map = rs.renderer.read();
+        let Some(lr) = map.callback_resources.get::<LiveRenderer>() else { return };
+        self.live_samples_now = lr.sample_index;
+        self.live_samples_target = lr.sample_count;
+        self.live_dispatch_ms = lr.last_dispatch_ms;
+        let due = force_cache || self.pipeline_saved_at.elapsed() > Duration::from_secs(6);
+        if due {
+            if let Some(data) = lr.cache_data() {
+                if !data.is_empty() && data.len() != self.last_pipeline_bytes {
+                    let path = storage::data_dir().join("pipeline.cache");
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&path, &data).is_ok() {
+                        self.last_pipeline_bytes = data.len();
+                        self.pipeline_saved_at = Instant::now();
+                    }
+                } else if self.pipeline_saved_at.elapsed() > Duration::from_secs(6) {
+                    self.pipeline_saved_at = Instant::now();
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Thumbnails
+    // ------------------------------------------------------------------
+    pub(crate) fn load_thumb_texture(&mut self, ctx: &egui::Context, id: &str, path: &std::path::Path) -> bool {
+        let Ok(img) = image::open(path) else { return false };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let handle = ctx.load_texture(format!("gallery-thumb-{id}"), color, egui::TextureOptions::LINEAR);
+        self.gallery_tex.insert(id.to_string(), handle);
+        self.gallery_failed.remove(id);
+        true
+    }
+
+    pub(crate) fn enqueue_thumbnail(&mut self, id: &str, scene: &ScenePreset, pose: &CameraPose) {
+        if self.gallery_tex.contains_key(id) || self.gallery_failed.contains(id) {
+            return;
+        }
+        if self.thumb_requested.contains(id) {
+            return;
+        }
+        if self.thumb_worker.is_none() {
+            self.thumb_worker = Some(ThumbWorker::spawn(self.settings.export_device));
+        }
+        let path = storage::thumbs_dir().join(format!("{id}.png"));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let req = ThumbRequest {
+            scene: scene.clone(),
+            pose: pose.clone(),
+            path,
+            id: id.to_string(),
+            time: if scene.animation.auto_animate { 1.5 } else { 0.0 },
+        };
+        if let Some(worker) = &self.thumb_worker {
+            match worker.tx.send(req) {
+                Ok(()) => {
+                    self.thumb_requested.insert(id.to_string());
+                }
+                Err(_) => {
+                    self.thumb_worker = None;
+                }
+            }
+        }
+    }
+
+    /// Load a cached/bundled thumbnail, or queue one render if it is missing.
+    pub(crate) fn ensure_thumbnail(&mut self, ctx: &egui::Context, id: &str, scene: &ScenePreset, pose: &CameraPose) {
+        if self.gallery_tex.contains_key(id) || self.gallery_failed.contains(id) || self.thumb_requested.contains(id) {
+            return;
+        }
+        if let Some(path) = storage::find_thumbnail(id) {
+            if self.load_thumb_texture(ctx, id, &path) {
+                return;
+            }
+        }
+        self.enqueue_thumbnail(id, scene, pose);
+    }
+
+    // ------------------------------------------------------------------
+    // AI director
+    // ------------------------------------------------------------------
+    pub(crate) fn ai_set_provider(&mut self, provider: AiProvider) {
+        if self.ai_provider == provider || self.ai_busy {
+            return;
+        }
+        self.ai_provider = provider;
+        self.ai_base = provider.default_base().into();
+        self.ai_model = provider.default_model().into();
+        self.ai_models.clear();
+        self.ai_models_status.clear();
+        self.ai_status.clear();
+        self.ai_error = None;
+        self.ai_proposal = None;
+        self.ai_fetch_models();
+    }
+
+    pub(crate) fn ai_fetch_models(&mut self) {
+        if self.ai_pending == AiWorkerKind::Models {
+            return;
+        }
+        self.ai_pending = AiWorkerKind::Models;
+        self.ai_models_status = format!("Contacting {} at {}...", self.ai_provider.name(), self.ai_base);
+        let tx = self.ai_tx.clone();
+        let provider = self.ai_provider;
+        let base = self.ai_base.clone();
+        std::thread::spawn(move || {
+            let result = ai::fetch_models(provider, &base);
+            let _ = tx.send(AiResult::Models(result));
+        });
+    }
+
+    pub(crate) fn ai_run_task(&mut self) {
+        if self.ai_busy {
+            return;
+        }
+        if self.ai_model.trim().is_empty() {
+            self.ai_error = Some("Enter a model name (or refresh the model list).".into());
+            return;
+        }
+        self.ai_busy = true;
+        self.ai_pending = AiWorkerKind::Proposal;
+        self.ai_error = None;
+        self.ai_proposal = None;
+        self.ai_status = format!("{} is thinking… ({})", self.ai_provider.name(), self.ai_task.label());
+        let tx = self.ai_tx.clone();
+        let req = AiRequest {
+            provider: self.ai_provider,
+            base_url: self.ai_base.clone(),
+            model: self.ai_model.trim().to_string(),
+            task: self.ai_task,
+            scene: self.scene.clone(),
+        };
+        std::thread::spawn(move || {
+            let result = ai::request_proposal(&req);
+            let _ = tx.send(AiResult::Proposal(result));
+        });
+    }
+
+    pub(crate) fn ai_apply_proposal(&mut self, ctx: &egui::Context) {
+        let Some(prop) = self.ai_proposal.clone() else { return };
+        if prop.task == AiTask::Explain {
+            return;
+        }
+        let snapshot = (self.scene.clone(), self.base_iterations);
+        self.record_before_action();
+        match prop.task {
+            AiTask::Journey => {
+                let Some(keys) = prop.keys.clone() else {
+                    self.ai_error = Some("The proposal has no valid keyframes.".into());
+                    return;
+                };
+                if keys.len() < 2 {
+                    self.ai_error = Some("The proposal needs at least two keyframes.".into());
+                    return;
+                }
+                if self.ambient_active {
+                    self.toggle_ambient(ctx);
+                }
+                self.timeline.keys = keys;
+                self.timeline.duration = self.timeline.keys.last().map(|k| k.t).unwrap_or(20.0).max(1.0);
+                self.timeline.looped = false;
+                self.timeline.speed = 1.0;
+                self.timeline.time = 0.0;
+                self.timeline.selected = None;
+                self.timeline.manual_edit = false;
+                self.timeline.playing = false;
+                self.timeline.name = format!("AI journey — {}", prop.summary.chars().take(44).collect::<String>());
+                self.timeline.journey_id = None;
+                self.timeline.scene_base = self.scene.clone();
+                self.enter_mode(ctx, NavMode::Cinematic);
+                self.timeline.playing = true;
+                self.ai_undo = Some(snapshot);
+                self.ai_last_note = prop.summary.clone();
+                self.after_action();
+                self.modal = Modal::None;
+                self.toast("AI journey applied and playing. Use Undo (Ctrl+Z) to remove it.");
+                return;
+            }
+            _ => {
+                if let Some(pal) = prop.palette {
+                    self.scene.palette = pal;
+                    self.scene.palette_name = "AI Director".into();
+                    self.scene.palette_offset = 0.0;
+                }
+                if let Some(mat) = prop.material {
+                    self.scene.material = mat;
+                }
+                if let Some(mut light) = prop.lighting {
+                    light.validate();
+                    self.scene.lighting = light;
+                }
+                if let Some(mut fractal) = prop.fractal {
+                    let mut keep = self.scene.fractal.clone();
+                    // Keep structure-defining fields if the model omitted them
+                    // (serde defaults); only apply values that pass validation.
+                    keep.power = fractal.power;
+                    keep.scale = fractal.scale;
+                    keep.fold = fractal.fold;
+                    keep.bailout = fractal.bailout;
+                    keep.offset = fractal.offset;
+                    keep.rotation = fractal.rotation;
+                    keep.twist = fractal.twist;
+                    keep.symmetry = fractal.symmetry;
+                    keep.repeat = fractal.repeat;
+                    keep.blend = fractal.blend;
+                    keep.de_scale = fractal.de_scale;
+                    if fractal.iterations > 0 {
+                        keep.iterations = fractal.iterations;
+                    }
+                    fractal = keep;
+                    fractal.validate(self.scene.formula);
+                    self.base_iterations = fractal.iterations;
+                    self.scene.fractal = fractal;
+                    worlds::apply_quality(&mut self.scene, self.settings.quality, self.base_iterations);
+                }
+                if let Some(name) = prop.name.clone() {
+                    self.scene.name = name;
+                }
+                if let Some(desc) = prop.description.clone() {
+                    self.scene.description = desc;
+                }
+                if let Some(mut cam) = prop.camera.clone() {
+                    cam.sanitize();
+                    self.scene.camera = cam;
+                    if !self.is_2d() {
+                        self.precision.reset(&self.scene.camera);
+                    }
+                }
+                self.scene.validate();
+                self.ai_undo = Some(snapshot);
+                self.ai_last_note = prop.summary.clone();
+                self.timeline.scene_base = self.scene.clone();
+                self.after_action();
+                self.modal = Modal::None;
+                self.toast(format!("AI director applied: {}. Undo with Ctrl+Z.", prop.summary));
+            }
+        }
+    }
+
+    pub(crate) fn ai_undo_last(&mut self) {
+        let Some((scene, base)) = self.ai_undo.take() else {
+            self.toast("No AI change to undo.");
+            return;
+        };
+        self.record_before_action();
+        self.scene = scene;
+        self.base_iterations = base;
+        self.scene.validate();
+        self.last_content = self.content_view();
+        self.edit_dirty_since = None;
+        self.timeline.scene_base = self.scene.clone();
+        if self.mode == NavMode::Cinematic {
+            self.timeline.playing = false;
+            self.timeline.manual_edit = false;
+            self.timeline.time = 0.0;
+        }
+        self.after_action();
+        self.toast("Last AI change undone.");
+    }
+
+    // ------------------------------------------------------------------
+    // Capture jobs
+    // ------------------------------------------------------------------
+    pub(crate) fn start_export(&mut self, ctx: &egui::Context) {
+        if self.active_export.as_ref().map(|j| j.handle.is_some()).unwrap_or(false) {
+            self.toast("An export is already running. Pause, cancel or wait for it to finish.");
+            return;
+        }
+        if self.ambient_active {
+            self.toggle_ambient(ctx);
+        }
+        self.settings.validate();
+        let width = self.cap_width.clamp(64, 8192);
+        let height = self.cap_height.clamp(64, 8192);
+        let samples = self.cap_samples.clamp(1, 128);
+        let ss = self.cap_ss.clamp(1, 3);
+        let fps = self.cap_fps.clamp(1, 60);
+        let duration = self.cap_duration.clamp(1.0, 120.0);
+        if (self.capture_kind == CaptureKind::Video || self.capture_kind == CaptureKind::Frames)
+            && (width % 2 != 0 || height % 2 != 0)
+        {
+            // Even dimensions are required by yuv420p video encoding; make them even.
+            self.cap_width = width + (width % 2);
+            self.cap_height = height + (height % 2);
+        }
+        let width = self.cap_width.clamp(64, 8192);
+        let height = self.cap_height.clamp(64, 8192);
+        let raw_path = self.cap_path.trim().to_string();
+        if raw_path.is_empty() {
+            self.toast("Choose an output path first.");
+            return;
+        }
+        let mut out_path = PathBuf::from(&raw_path);
+        let control = ExportControl::new();
+        let request = match self.capture_kind {
+            CaptureKind::Still => {
+                if out_path.extension().is_none() {
+                    out_path.set_extension("png");
+                }
+                if out_path.is_dir() {
+                    self.toast("The still output path is a directory. Use a file name ending in .png.");
+                    return;
+                }
+                let eff = EffectiveRender::from_scene(&self.scene, self.settings.remove_flashes, false);
+                let pose = self.scene.camera.clone();
+                let time = if self.scene.animation.auto_animate { self.anim_time } else { 0.0 };
+                ExportRequest::Still {
+                    scene: self.scene.clone(),
+                    effective: eff,
+                    pose,
+                    time,
+                    width,
+                    height,
+                    samples,
+                    supersample: ss,
+                    path: out_path.clone(),
+                }
+            }
+            CaptureKind::Video | CaptureKind::Frames => {
+                if self.timeline.keys.len() < 2 {
+                    self.toast("No camera path yet. Record a flight or open a 3D world, then export again.");
+                    return;
+                }
+                let old_dur = self.timeline.effective_duration().max(0.05);
+                let scale_t = duration / old_dur;
+                let mut keys = self.timeline.keys.clone();
+                for k in &mut keys {
+                    k.t = (k.t * scale_t).clamp(0.0, duration);
+                }
+                keys.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+                let mut base = self.timeline.scene_base.clone();
+                // Use the working render settings and animation switches, while
+                // keeping the timeline's base shape, material and lighting.
+                base.render = self.scene.render.clone();
+                base.animation = self.timeline.scene_base.animation.clone();
+                base.palette_offset = 0.0;
+                base.validate();
+                let eff = EffectiveRender::from_scene(&base, self.settings.remove_flashes, false);
+                if self.capture_kind == CaptureKind::Video {
+                    if out_path.extension().is_none() {
+                        out_path.set_extension("mp4");
+                    }
+                    if let Err(e) = &self.ffmpeg_status {
+                        self.toast(format!("FFmpeg is not ready: {e}"));
+                        return;
+                    }
+                    ExportRequest::Video {
+                        scene: base,
+                        effective: eff,
+                        keys,
+                        duration,
+                        fps,
+                        width,
+                        height,
+                        samples,
+                        supersample: ss,
+                        path: out_path.clone(),
+                        ffmpeg: export::ffmpeg_binary(),
+                    }
+                } else {
+                    ExportRequest::Frames {
+                        scene: base,
+                        effective: eff,
+                        keys,
+                        duration,
+                        fps,
+                        width,
+                        height,
+                        samples,
+                        supersample: ss,
+                        directory: out_path.clone(),
+                    }
+                }
+            }
+        };
+        if let Some(parent) = out_path.parent() {
+            self.settings.last_export_dir = parent.display().to_string();
+        }
+        self.settings.capture_resolution = [width, height];
+        self.settings.capture_samples = samples;
+        self.settings.capture_supersample = ss;
+        self.settings.capture_fps = fps;
+        self.settings.capture_duration = duration;
+        self.project_dirty = true;
+        let label = match self.capture_kind {
+            CaptureKind::Still => format!("Still {}×{} · {samples} samples · SSAA {ss}", width, height),
+            CaptureKind::Video => format!("Video {}×{} · {fps} fps · {duration:.1}s · {samples} samples", width, height),
+            CaptureKind::Frames => format!("Frames {}×{} · {fps} fps · {duration:.1}s", width, height),
+        };
+        self.last_export_note = String::new();
+        let dev_index = self.settings.export_device;
+        let c2 = control.clone();
+        let handle = std::thread::spawn(move || -> Result<PathBuf, String> {
+            let device = export::ExportDevice::new(dev_index)?;
+            export::run_export_job(&device, request, &c2)
+        });
+        self.active_export = Some(ActiveExport {
+            control,
+            handle: Some(handle),
+            kind: self.capture_kind,
+            label,
+            path: out_path,
+            notified: false,
+        });
+    }
+
+    pub(crate) fn poll_active_export(&mut self) {
+        let mut finalize: Option<(Result<PathBuf, String>, bool, CaptureKind, String, PathBuf)> = None;
+        if let Some(job) = self.active_export.as_mut() {
+            let snap = job.control.snapshot();
+            if job.handle.is_some() && snap.done {
+                if let Some(handle) = job.handle.take() {
+                    let result = handle.join().unwrap_or_else(|_| Err("The export worker stopped unexpectedly.".into()));
+                    finalize = Some((result, job.notified, job.kind, job.label.clone(), job.path.clone()));
+                    job.notified = true;
+                }
+            }
+        }
+        if let Some((result, already_notified, kind, label, path)) = finalize {
+            if already_notified {
+                return;
+            }
+            let snap = self.active_export.as_ref().map(|j| j.control.snapshot()).unwrap_or_default();
+            match result {
+                Ok(out) => {
+                    let size = if out.is_file() {
+                        std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0)
+                    } else {
+                        std::fs::read_dir(&out)
+                            .map(|rd| rd.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+                            .unwrap_or(0)
+                    };
+                    let sz = human_size(size);
+                    let msg = format!("Export complete: {} ({}) in {:.1}s", out.display(), sz, snap.elapsed_s());
+                    self.last_export_note = msg.clone();
+                    self.toast(msg);
+                    self.project_dirty = true;
+                    let _ = (kind, label, path);
+                }
+                Err(e) => {
+                    let msg = if e == "Cancelled" {
+                        "Export cancelled. Partial files may remain.".to_string()
+                    } else {
+                        format!("Export failed: {e}")
+                    };
+                    self.last_export_note = msg.clone();
+                    self.toast(msg);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Worker polling
+    // ------------------------------------------------------------------
+    pub(crate) fn poll_workers(&mut self, ctx: &egui::Context) {
+        // Export completion
+        self.poll_active_export();
+
+        // Thumbnail worker
+        if let Some(worker) = &self.thumb_worker {
+            let mut results = Vec::new();
+            while let Ok(r) = worker.rx.try_recv() {
+                results.push(r);
+            }
+            for (id, path, res) in results {
+                match res {
+                    Ok(()) => {
+                        if !self.load_thumb_texture(ctx, &id, &path) {
+                            self.gallery_failed.insert(id.clone());
+                        }
+                    }
+                    Err(e) => {
+                        self.thumb_requested.remove(&id);
+                        self.gallery_failed.insert(id.clone());
+                        let _ = e;
+                    }
+                }
+            }
+        }
+
+        // AI results
+        let mut ai_results = Vec::new();
+        while let Ok(r) = self.ai_rx.try_recv() {
+            ai_results.push(r);
+        }
+        for r in ai_results {
+            match r {
+                AiResult::Models(res) => {
+                    if self.ai_pending == AiWorkerKind::Models {
+                        self.ai_pending = AiWorkerKind::None;
+                    }
+                    match res {
+                        Ok(list) => {
+                            self.ai_models_status = format!("{} model(s) available.", list.len());
+                            if !list.iter().any(|m| m == &self.ai_model) || self.ai_model == AiProvider::LmStudio.default_model() {
+                                if let Some(first) = list.first() {
+                                    self.ai_model = first.clone();
+                                }
+                            }
+                            self.ai_models = list;
+                        }
+                        Err(e) => self.ai_models_status = e,
+                    }
+                }
+                AiResult::Proposal(res) => {
+                    self.ai_busy = false;
+                    self.ai_pending = AiWorkerKind::None;
+                    match res {
+                        Ok(p) => {
+                            self.ai_status = format!("Proposal ready: {}", p.summary);
+                            self.ai_error = None;
+                            self.ai_proposal = Some(p);
+                        }
+                        Err(e) => {
+                            self.ai_status = "No proposal.".into();
+                            self.ai_error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Live viewport uniforms
+    // ------------------------------------------------------------------
+    pub(crate) fn make_viewport_request(&mut self, view_size_px: [u32; 2], view_origin_px: [u32; 2]) -> ViewportRequest {
+        let w = view_size_px[0].max(1);
+        let h = view_size_px[1].max(1);
+        self.viewport_px = [w, h];
+        let profile = self.settings.quality.profile();
+        let anim_live = self.scene.animation.auto_animate && !self.is_2d();
+        let adaptive_moving = self.moving_now || anim_live;
+        let base_scale = if adaptive_moving {
+            profile.live_scale * self.adapt_scale
+        } else {
+            profile.idle_scale
+        };
+        let base_scale = base_scale.clamp(0.35, 1.0);
+        let rw = (((w as f32) * base_scale).round() as u32).clamp(64, 8192);
+        let rh = (((h as f32) * base_scale).round() as u32).clamp(64, 8192);
+        let mut effective = EffectiveRender::from_scene(&self.scene, self.settings.remove_flashes, self.settings.ghost_flight);
+        if adaptive_moving {
+            effective = effective.moving_variant(self.adapt_scale);
+        }
+        if self.is_2d() {
+            effective.max_steps = 24;
+            effective.flags &= !(FLAG_REFLECTIONS | FLAG_SOFT_SHADOWS | FLAG_AO | FLAG_VOLUMETRIC);
+            effective.iterations = self.scene.fractal.iterations.clamp(8, 512);
+        }
+        let target_samples = if anim_live || adaptive_moving {
+            1
+        } else {
+            self.scene.render.live_samples.clamp(1, 128)
+        };
+        let time = if anim_live { self.anim_time } else { 0.0 };
+        let uniforms = crate::gpu::GpuUniforms::build(
+            &self.scene,
+            &effective,
+            &self.scene.camera,
+            [rw, rh],
+            [0, 0],
+            [rw, rh],
+            0,
+            target_samples,
+            time,
+        );
+        let post = PostUniform::build(
+            &self.scene,
+            &effective,
+            [w as f32, h as f32, view_origin_px[0] as f32, view_origin_px[1] as f32],
+            [rw, rh],
+            time,
+            &self.scene.camera,
+        );
+        let reset = match &self.last_live {
+            Some((u, p, s)) => *u != uniforms || *p != post || *s != [rw, rh],
+            None => true,
+        };
+        self.last_live = Some((uniforms, post, [rw, rh]));
+        self.live_samples_target = target_samples;
+        ViewportRequest { uniforms, post, reset_accum: reset }
+    }
+
+    // ------------------------------------------------------------------
+    // After-UI synchronization and the eframe update loop
+    // ------------------------------------------------------------------
+    pub(crate) fn after_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        // Keep derived timeline/guided bases in sync with edits made in the UI.
+        if self.mode == NavMode::Cinematic && !self.ambient_active {
+            if self.timeline.keys.len() >= 2 && !self.timeline.manual_edit {
+                if let Some(eval) = evaluate_keys(&self.timeline.keys, self.timeline.time) {
+                    let mut base = self.scene.clone();
+                    Self::deapply_eval(&mut base, &eval);
+                    base.camera = eval.pose.clone();
+                    base.palette_offset = 0.0;
+                    self.timeline.scene_base = base;
+                }
+            } else {
+                self.timeline.scene_base = self.scene.clone();
+            }
+        } else if self.mode == NavMode::Guided && !self.ambient_active {
+            if let Some(eval) = evaluate_keys(&self.guided_keys, self.guided_time) {
+                let mut base = self.scene.clone();
+                Self::deapply_eval(&mut base, &eval);
+                base.palette_offset = 0.0;
+                self.guided_base = base;
+            }
+        } else if !self.ambient_active && self.recording.is_none() {
+            // In manual modes the timeline base mirrors the shaped scene so
+            // video exports use the current look.
+            self.timeline.scene_base = self.scene.clone();
+        }
+
+        // History debounce for slider edits.
+        if self.modal != Modal::Blend && self.recording.is_none() {
+            let cur = self.content_view();
+            if cur != self.last_content {
+                if self.edit_dirty_since.is_none() {
+                    self.edit_dirty_since = Some(now);
+                }
+                if now.duration_since(self.edit_dirty_since.unwrap_or(now)) > Duration::from_millis(650) {
+                    self.push_history_now();
+                }
+            } else {
+                self.edit_dirty_since = None;
+            }
+            if cur != self.last_content || self.active_export.is_some() {
+                self.project_dirty = true;
+            }
+            if cur != self.last_content && self.mode == NavMode::FreeFlight && self.is_2d() {
+                // 2D pan/zoom is stored in the project but not treated as a shape edit.
+                self.last_content = self.content_view();
+                self.project_dirty = true;
+            }
+            // Camera flight also changes the saved working scene. Compare
+            // against the last saved snapshot so flying triggers autosave.
+            let current = self.ambient_base.as_ref().unwrap_or(&self.scene);
+            if self.project.last_scene.as_ref() != Some(current) {
+                self.project_dirty = true;
+            }
+        }
+
+        // Style changes from accessibility toggles.
+        if self.settings.high_contrast != self.last_high_contrast || self.settings.reduced_motion != self.last_reduced_motion {
+            self.last_high_contrast = self.settings.high_contrast;
+            self.last_reduced_motion = self.settings.reduced_motion;
+            crate::ui::setup_style(ctx, &self.settings);
+        }
+
+        // Save periodically while something changed.
+        if self.project_dirty && self.last_save.elapsed() > Duration::from_millis(1500) && self.recording.is_none() {
+            self.save_project_now();
+        }
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            if self.recording.is_some() {
+                self.finish_recording(false, ctx, false);
+            }
+            self.save_project_now();
+        }
+
+        // Renderer stats and pipeline cache.
+        self.collect_renderer_stats(frame, close_requested);
+
+        // Persistent repaint for progressive accumulation and animation.
+        let wait = if self.live_samples_now < self.live_samples_target {
+            Duration::from_millis(4)
+        } else if self.moving_now || self.scene.animation.auto_animate {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(16)
+        };
+        ctx.request_repaint_after(wait);
+    }
+}
+
+pub(crate) fn human_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl eframe::App for FractalOdysseyApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let real_dt = now.duration_since(self.last_frame).as_secs_f32().max(0.0005);
+        self.last_frame = now;
+        let dt = real_dt.clamp(0.001, 0.1);
+        let inst_fps = 1.0 / real_dt;
+        self.fps_smooth += (inst_fps.clamp(1.0, 480.0) - self.fps_smooth) * 0.08;
+        self.frame_ms_smooth += (real_dt * 1000.0 - self.frame_ms_smooth) * 0.1;
+
+        self.poll_screenshot(ctx);
+        crate::tour::tick(self, ctx);
+        if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        self.poll_workers(ctx);
+        self.handle_global_keys(ctx);
+        self.step_navigation(ctx, dt);
+        self.build_ui(ctx);
+        self.after_ui(ctx, frame);
+    }
+}
+
+impl FractalOdysseyApp {
+    /// F12 captures the application framebuffer, including the interface, and
+    /// writes a PNG to the exports folder. eframe delivers the image through
+    /// the next frame's input events.
+    fn poll_screenshot(&mut self, ctx: &egui::Context) {
+        let shots: Vec<(std::sync::Arc<egui::ColorImage>, Option<String>)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { image, user_data, .. } => {
+                        let path = user_data
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.downcast_ref::<String>())
+                            .cloned();
+                        Some((image.clone(), path))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        let auto_target = std::env::var("FRACTAL_ODYSSEY_AUTOSHOT").ok().filter(|s| !s.trim().is_empty());
+        for (image, user_path) in shots {
+            let [w, h] = image.size;
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for p in &image.pixels {
+                rgba.extend_from_slice(&p.to_array());
+            }
+            let path = if let Some(t) = &user_path {
+                let p = std::path::PathBuf::from(t);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                p.clone()
+            } else if let Some(t) = &auto_target {
+                let p = std::path::PathBuf::from(t);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                p.clone()
+            } else {
+                let dir = storage::exports_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                dir.join(format!("fractal-odyssey-{stamp}.png"))
+            };
+            match image::save_buffer(&path, &rgba, w as u32, h as u32, image::ColorType::Rgba8) {
+                Ok(_) => {
+                    if user_path.is_none() {
+                        self.toast(format!("Saved screenshot · {}", path.display()));
+                    }
+                    if auto_target.is_some() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Err(e) => self.toast(format!("Could not save screenshot: {e}")),
+            }
+        }
+        // Deterministic automated window capture: `--ui-shot FILE` sets this
+        // variable. Wait for startup and accumulation, then ask eframe for one
+        // framebuffer image and close after saving it.
+        if let Some(target) = auto_target {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SHOT_FRAME: AtomicU32 = AtomicU32::new(0);
+            static SHOT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SHOT_DONE.load(Ordering::SeqCst) {
+                let f = SHOT_FRAME.fetch_add(1, Ordering::SeqCst) + 1;
+                if f == 150 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                    ctx.request_repaint();
+                } else if f < 150 {
+                    ctx.request_repaint();
+                }
+                // Stop the screenshot loop once the file exists (save happens
+                // on the following frame's event).
+                if std::path::Path::new(&target).exists() {
+                    SHOT_DONE.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}

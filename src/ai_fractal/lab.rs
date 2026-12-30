@@ -13,6 +13,7 @@ use crate::worlds;
 use eframe::egui;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -128,6 +129,8 @@ pub struct AiLabState {
     pub progress: GenerationProgress,
     pub busy: bool,
     pub last_report: Option<ProbeReport>,
+    /// Recent 128x128 probe images keyed by render-relevant spec hash.
+    pub probe_previews: VecDeque<(u64, super::probe::ProbePreview)>,
     pub last_error: Option<String>,
     pub code_draft: String,
     pub code_is_2d: bool,
@@ -179,6 +182,7 @@ impl Default for AiLabState {
             progress: GenerationProgress::Idle,
             busy: false,
             last_report: None,
+            probe_previews: VecDeque::new(),
             last_error: None,
             code_draft: "fn ai_fractal_de(p_in: vec3<f32>, u: AiParams) -> vec2<f32> {\n    let d = length(p_in) - 1.25;\n    return vec2<f32>(d * 0.65, clamp(0.5 + p_in.y * 0.1, 0.0, 1.0));\n}\n".into(),
             code_is_2d: false,
@@ -197,6 +201,24 @@ impl Default for AiLabState {
 }
 
 impl AiLabState {
+    /// Store a probe image, keeping a small bounded history.
+    pub fn store_probe_preview(&mut self, key: u64, preview: super::probe::ProbePreview) {
+        self.probe_previews.retain(|(k, _)| *k != key);
+        self.probe_previews.push_back((key, preview));
+        while self.probe_previews.len() > 32 {
+            self.probe_previews.pop_front();
+        }
+    }
+
+    /// Look up a stored probe image for a spec hash.
+    pub fn probe_preview(&self, key: u64) -> Option<&super::probe::ProbePreview> {
+        self.probe_previews
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, p)| p)
+    }
+
     /// Human-readable probe summary for the status panel.
     pub fn probe_summary(&self) -> Option<String> {
         let r = self.last_report.as_ref()?;

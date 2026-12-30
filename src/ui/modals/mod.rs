@@ -130,6 +130,14 @@ mod smoke_tests {
         app.ai_lab.probe_count = 5;
         app.ai_lab.probe_passed = 4;
         app.ai_lab.pending_spec = Some(builtin[1].clone());
+        app.ai_lab.store_probe_preview(
+            crate::ai_fractal::probe::preview_key(&builtin[0]),
+            crate::ai_fractal::probe::sample_preview(1),
+        );
+        app.ai_lab.store_probe_preview(
+            crate::ai_fractal::probe::preview_key(&builtin[1]),
+            crate::ai_fractal::probe::sample_preview(2),
+        );
         app.ai_lab.failed_attempts = vec!["Probe failed: empty void".into()];
         app.ai_lab.progress =
             crate::ai_fractal::GenerationProgress::Failed("Probe failed: empty void".into());

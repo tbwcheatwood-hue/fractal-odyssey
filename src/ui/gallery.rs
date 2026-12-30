@@ -15,7 +15,16 @@ impl FractalOdysseyApp {
         label: &str,
     ) {
         if let Some(tex) = self.gallery_tex.get(id) {
-            ui.add(egui::Image::new((tex.id(), size)));
+            let px = tex.size();
+            if px[0] == px[1] {
+                // Square 128x128 probe previews stay square inside the card.
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let side = size.y.min(size.x);
+                let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+                ui.put(img_rect, egui::Image::new((tex.id(), img_rect.size())));
+            } else {
+                ui.add(egui::Image::new((tex.id(), size)));
+            }
         } else {
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
             let p = ui.painter();
@@ -132,7 +141,11 @@ impl FractalOdysseyApp {
                 egui::ScrollArea::vertical().id_salt("gallery_scroll").auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("gallery_grid").num_columns(cols).spacing([12.0, 12.0]).show(ui, |ui| {
                         for (n, w) in entries.iter().enumerate() {
-                            self.ensure_thumbnail(&w.id, &w.scene, &w.scene.camera);
+                            if let Some(spec) = &w.scene.ai_fractal {
+                                self.ensure_ai_preview(ui.ctx(), &w.id, spec);
+                            } else {
+                                self.ensure_thumbnail(&w.id, &w.scene, &w.scene.camera);
+                            }
                             let selected = self.active_world_id == w.id;
                             let frame = egui::Frame::default()
                                 .fill(if selected { C_CARD_HI } else { C_CARD })

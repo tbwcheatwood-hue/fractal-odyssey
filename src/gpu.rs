@@ -1,6 +1,7 @@
 //! GPU data contracts, uniform packing, live rendering callback resources,
 //! and the offline tiled renderer used by still and video exports.
 
+use crate::ai_fractal::probe::ProbePreview;
 use crate::ai_fractal::{AiCameraHint, AiFractalMode, ProbeReport, ProbeVerdict};
 use crate::model::{CameraPose, FormulaId, QualityPreset, ScenePreset};
 use crate::navigation::camera_basis;
@@ -1030,6 +1031,17 @@ impl LiveRenderer {
         source: &str,
         scene: &ScenePreset,
     ) -> Result<ProbeReport, String> {
+        self.probe_ai_source_preview(source, scene)
+            .map(|out| out.report)
+    }
+
+    /// Same as [`probe_ai_source`], and also return the 128x128 RGBA probe
+    /// image that matches the accepted candidate and camera.
+    pub fn probe_ai_source_preview(
+        &mut self,
+        source: &str,
+        scene: &ScenePreset,
+    ) -> Result<ProbeImageResult, String> {
         if self.device_lost.load(Ordering::SeqCst) {
             return Err("Graphics device is unavailable after a device loss.".into());
         }
@@ -1061,8 +1073,9 @@ impl LiveRenderer {
             return Err(format!("GPU pipeline validation failed: {err}"));
         }
 
-        let samples = self.run_probe_pass(&pipeline, scene)?;
-        let mut report = crate::ai_fractal::probe::evaluate_probe(&samples);
+        let pass = self.run_probe_pass(&pipeline, scene)?;
+        let mut report = crate::ai_fractal::probe::evaluate_probe(&pass.samples);
+        let mut preview = pass.preview;
         if report.verdict == ProbeVerdict::CameraInside {
             let (pos, _, _, fwd, _) = camera_basis(&scene.camera);
             let hint = scene
@@ -1083,11 +1096,12 @@ impl LiveRenderer {
                     0.0,
                 );
                 test_scene.camera.sanitize();
-                let test_samples = self.run_probe_pass(&pipeline, &test_scene)?;
-                let mut test_report = crate::ai_fractal::probe::evaluate_probe(&test_samples);
+                let test_pass = self.run_probe_pass(&pipeline, &test_scene)?;
+                let mut test_report = crate::ai_fractal::probe::evaluate_probe(&test_pass.samples);
                 if test_report.verdict == ProbeVerdict::Pass {
                     test_report.suggested_camera_pos = Some(candidate);
                     report = test_report;
+                    preview = test_pass.preview;
                     break;
                 }
             }
@@ -1095,7 +1109,7 @@ impl LiveRenderer {
         if report.verdict == ProbeVerdict::Pass {
             self.cache_probe_pipeline(source, pipeline);
         }
-        Ok(report)
+        Ok(ProbeImageResult { report, preview })
     }
 
     fn cache_probe_pipeline(&mut self, source: &str, pipeline: wgpu::ComputePipeline) {
@@ -1113,7 +1127,7 @@ impl LiveRenderer {
         &self,
         pipeline: &wgpu::ComputePipeline,
         scene: &ScenePreset,
-    ) -> Result<Vec<crate::ai_fractal::probe::ProbeSample>, String> {
+    ) -> Result<ProbePass, String> {
         const SIZE: u32 = 128;
         const ROW_BYTES: u32 = SIZE * 8; // Rgba16Float = 8 bytes per pixel.
         let effective = EffectiveRender::from_scene(scene, false, false);
@@ -1227,9 +1241,10 @@ impl LiveRenderer {
         }
         let data = slice.get_mapped_range();
         let samples = decode_probe_samples(&data, SIZE, ROW_BYTES);
+        let preview = decode_probe_preview(&data, SIZE, ROW_BYTES);
         drop(data);
         readback.unmap();
-        Ok(samples)
+        Ok(ProbePass { samples, preview })
     }
 
     /// Disk cache persistence is disabled; callers get no bytes to write.
@@ -1270,6 +1285,17 @@ impl egui_wgpu::CallbackTrait for FractalCallback {
     }
 }
 
+/// Result of one protected AI GPU probe, including the 128x128 preview image.
+pub struct ProbeImageResult {
+    pub report: ProbeReport,
+    pub preview: ProbePreview,
+}
+
+struct ProbePass {
+    samples: Vec<crate::ai_fractal::probe::ProbeSample>,
+    preview: ProbePreview,
+}
+
 fn half_to_f32(bits: u16) -> f32 {
     let sign = if (bits & 0x8000) != 0 {
         -1.0f32
@@ -1292,6 +1318,51 @@ fn half_to_f32(bits: u16) -> f32 {
         }
     } else {
         sign * (1.0 + frac / 1024.0) * 2.0f32.powi(exp - 15)
+    }
+}
+
+fn tonemap_probe_channel(v: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else {
+        let mapped = v / (1.0 + v);
+        (mapped.powf(1.0 / 2.2) * 255.0).clamp(0.0, 255.0) as u8
+    }
+}
+
+/// Turn the 128x128 HDR readback into an RGBA preview image. Invalid pixels
+/// become magenta so NaN or Inf output is easy to see.
+fn decode_probe_preview(data: &[u8], size: u32, row_bytes: u32) -> ProbePreview {
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    let row_bytes = row_bytes as usize;
+    for y in 0..size as usize {
+        let row = y * row_bytes;
+        for x in 0..size as usize {
+            let off = row + x * 8;
+            if off + 8 > data.len() {
+                rgba.extend_from_slice(&[0, 0, 0, 255]);
+                continue;
+            }
+            let r = half_to_f32(u16::from_le_bytes([data[off], data[off + 1]]));
+            let g = half_to_f32(u16::from_le_bytes([data[off + 2], data[off + 3]]));
+            let b = half_to_f32(u16::from_le_bytes([data[off + 4], data[off + 5]]));
+            let finite = r.is_finite() && g.is_finite() && b.is_finite();
+            if finite {
+                rgba.extend_from_slice(&[
+                    tonemap_probe_channel(r),
+                    tonemap_probe_channel(g),
+                    tonemap_probe_channel(b),
+                    255,
+                ]);
+            } else {
+                rgba.extend_from_slice(&[255, 0, 255, 255]);
+            }
+        }
+    }
+    ProbePreview {
+        width: size,
+        height: size,
+        rgba,
     }
 }
 
@@ -1547,5 +1618,14 @@ mod tests {
         assert!((samples[0].ray_dist - 2.0).abs() < 1.0e-6);
         assert!(samples[1].nan);
         assert!(!samples[1].hit);
+
+        let preview = decode_probe_preview(&row, 128, 128 * 8);
+        assert_eq!(preview.width, 128);
+        assert_eq!(preview.height, 128);
+        assert_eq!(preview.rgba.len(), 128 * 128 * 4);
+        // Pixel 0 is a finite color with full alpha; pixel 1 is magenta.
+        assert_eq!(preview.rgba[3], 255);
+        assert!(preview.rgba[0] > 0);
+        assert_eq!(&preview.rgba[4..8], &[255, 0, 255, 255]);
     }
 }

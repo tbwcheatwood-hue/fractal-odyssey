@@ -1,6 +1,66 @@
 //! CPU-side probe verdicts and camera-backoff calculations.
 
-use crate::ai_fractal::schema::{AiCameraHint, ProbeReport, ProbeVerdict};
+use crate::ai_fractal::schema::{
+    AiCameraHint, AiFractalMode, AiFractalSpec, AiPaletteHint, ProbeReport, ProbeVerdict,
+};
+use serde::Serialize;
+
+/// One 128x128 RGBA probe image. Used in the Lab comparison view and as an AI
+/// world preview in the Gallery.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbePreview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Hash only the render-relevant parts of a spec, so a probe image matches
+/// the candidate even after notes, tags or the model label change.
+pub fn preview_key(spec: &AiFractalSpec) -> u64 {
+    #[derive(Serialize)]
+    struct Key<'a> {
+        mode: &'a AiFractalMode,
+        camera: &'a AiCameraHint,
+        palette: &'a AiPaletteHint,
+    }
+    let key = Key {
+        mode: &spec.mode,
+        camera: &spec.camera,
+        palette: &spec.palette,
+    };
+    let bytes = serde_json::to_vec(&key).unwrap_or_default();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Small synthetic probe image for screenshot tours and UI tests.
+pub fn sample_preview(seed: u8) -> ProbePreview {
+    let size = 128u32;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    let phase = seed as f32 * 0.7;
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 / size as f32 - 0.5;
+            let fy = y as f32 / size as f32 - 0.5;
+            let r = (fx * fx + fy * fy).sqrt();
+            let ring = ((r * 22.0 + phase).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let glow = (1.0 - r * 2.2).max(0.0);
+            let red = (40.0 + glow * 190.0 + ring * 50.0).clamp(0.0, 255.0) as u8;
+            let green = (60.0 + ring * 160.0 + (1.0 - fy) * 30.0).clamp(0.0, 255.0) as u8;
+            let blue = (90.0 + glow * 120.0 + ring * 90.0).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    ProbePreview {
+        width: size,
+        height: size,
+        rgba,
+    }
+}
 
 /// One pixel from the 128x128 offscreen sanity probe.
 #[derive(Clone, Copy, Debug)]

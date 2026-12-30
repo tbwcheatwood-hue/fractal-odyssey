@@ -146,18 +146,48 @@ impl FractalOdysseyApp {
                         let mut probe_scene = self.scene.clone();
                         spec.apply_to_scene(&mut probe_scene);
                         probe_scene.validate();
-                        lr.probe_ai_source(&source, &probe_scene)
+                        lr.probe_ai_source_preview(&source, &probe_scene)
                     }
                     Err(e) => Err(e),
                 };
-                if let Ok(report) = &result {
-                    self.ai_lab.last_report = Some(report.clone());
+                if let Ok(out) = &result {
+                    self.ai_lab.last_report = Some(out.report.clone());
+                    let mut key_spec = spec.clone();
+                    if let Some(pos) = out.report.suggested_camera_pos {
+                        key_spec.camera.pos = pos;
+                        key_spec.camera.sanitize();
+                    }
+                    let key = crate::ai_fractal::probe::preview_key(&key_spec);
+                    self.ai_lab.store_probe_preview(key, out.preview.clone());
                     self.ai_lab.probe_count = self.ai_lab.probe_count.saturating_add(1);
-                    if report.verdict.is_pass() {
+                    if out.report.verdict.is_pass() {
                         self.ai_lab.probe_passed = self.ai_lab.probe_passed.saturating_add(1);
                     }
                 }
-                let _ = req.reply.send(result);
+                let _ = req.reply.send(result.map(|out| out.report));
+            }
+            // 128x128 AI probe previews for Gallery cards.
+            while let Ok(req) = self.ai_preview_rx.try_recv() {
+                let result = match crate::ai_fractal::wgsl_template::source_for_spec(&req.spec) {
+                    Ok(source) => {
+                        let mut probe_scene = self.scene.clone();
+                        req.spec.apply_to_scene(&mut probe_scene);
+                        probe_scene.validate();
+                        lr.probe_ai_source_preview(&source, &probe_scene)
+                    }
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(out) => {
+                        let key = crate::ai_fractal::probe::preview_key(&req.spec);
+                        self.ai_lab.store_probe_preview(key, out.preview.clone());
+                        self.save_ai_preview_png(&req.id, &out.preview);
+                        self.ai_preview_done.push((req.id, out.preview));
+                    }
+                    Err(e) => {
+                        self.record_thumb_error(&req.id, e);
+                    }
+                }
             }
             self.live_samples_now = lr.sample_index;
             self.live_samples_target = lr.sample_count;
@@ -276,6 +306,60 @@ impl FractalOdysseyApp {
     }
 
     /// Load a cached/bundled thumbnail, or queue one render if it is missing.
+    /// Write one probe preview to the thumbnail cache as a PNG.
+    fn save_ai_preview_png(&self, id: &str, preview: &crate::ai_fractal::probe::ProbePreview) {
+        let path = storage::thumbs_dir().join(format!("{id}.png"));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Some(img) =
+            image::RgbaImage::from_raw(preview.width, preview.height, preview.rgba.clone())
+        {
+            let _ = img.save(&path);
+        }
+    }
+
+    /// Preview an AI world with the 128x128 probe path. The same GPU probe
+    /// image is reused for the Lab comparison view and Gallery cards.
+    pub(crate) fn ensure_ai_preview(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        spec: &crate::ai_fractal::AiFractalSpec,
+    ) {
+        if self.gallery_tex.contains_key(id)
+            || self.gallery_failed.contains(id)
+            || self.thumb_requested.contains(id)
+        {
+            return;
+        }
+        if let Some(path) = storage::find_thumbnail(id) {
+            self.queue_thumb_decode(id, &path);
+            return;
+        }
+        let key = crate::ai_fractal::probe::preview_key(spec);
+        if let Some(preview) = self.ai_lab.probe_preview(key).cloned() {
+            self.save_ai_preview_png(id, &preview);
+            self.upload_thumb_texture(
+                ctx,
+                id,
+                preview.width as usize,
+                preview.height as usize,
+                preview.rgba,
+            );
+            return;
+        }
+        let req = AiPreviewRequest {
+            id: id.to_string(),
+            spec: spec.clone(),
+        };
+        if self.ai_preview_tx.send(req).is_ok() {
+            self.thumb_requested.insert(id.to_string());
+        } else {
+            self.record_thumb_error(id, "The AI preview channel closed.".into());
+        }
+    }
+
     pub(crate) fn ensure_thumbnail(&mut self, id: &str, scene: &ScenePreset, pose: &CameraPose) {
         if self.gallery_tex.contains_key(id)
             || self.gallery_failed.contains(id)
@@ -921,6 +1005,16 @@ impl FractalOdysseyApp {
                     self.record_thumb_error(&item.id, format!("Could not decode thumbnail: {e}"));
                 }
             }
+        }
+        let preview_done = std::mem::take(&mut self.ai_preview_done);
+        for (id, preview) in preview_done {
+            self.upload_thumb_texture(
+                ctx,
+                &id,
+                preview.width as usize,
+                preview.height as usize,
+                preview.rgba,
+            );
         }
 
         // AI Fractal Lab progress events and accepted specs.

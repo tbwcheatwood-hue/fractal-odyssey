@@ -95,6 +95,12 @@ pub(crate) struct ThumbRequest {
     pub time: f32,
 }
 
+/// Request for one 128x128 AI probe preview used as a Gallery thumbnail.
+pub(crate) struct AiPreviewRequest {
+    pub id: String,
+    pub spec: crate::ai_fractal::AiFractalSpec,
+}
+
 pub(crate) struct ThumbWorker {
     pub tx: Sender<ThumbRequest>,
     pub rx: Receiver<(String, PathBuf, Result<(), String>)>,
@@ -408,6 +414,7 @@ pub struct FractalOdysseyApp {
     pub(crate) gallery_filter_custom: bool,
     pub(crate) gallery_search: String,
     pub(crate) gallery_tex: HashMap<String, TextureHandle>,
+    pub(crate) ai_preview_tex: HashMap<u64, TextureHandle>,
     pub(crate) gallery_failed: HashSet<String>,
     pub(crate) gallery_errors: HashMap<String, String>,
     pub(crate) thumb_requested: HashSet<String>,
@@ -455,6 +462,9 @@ pub struct FractalOdysseyApp {
     pub(crate) ai_lab_probe_tx: Sender<crate::ai_fractal::ProbeRequest>,
     pub(crate) ai_lab_probe_rx: Receiver<crate::ai_fractal::ProbeRequest>,
     pub(crate) ai_lab_progress_rx: Option<Receiver<crate::ai_fractal::GenerationProgress>>,
+    pub(crate) ai_preview_tx: Sender<AiPreviewRequest>,
+    pub(crate) ai_preview_rx: Receiver<AiPreviewRequest>,
+    pub(crate) ai_preview_done: Vec<(String, crate::ai_fractal::probe::ProbePreview)>,
     pub(crate) ai_tx: Sender<AiResult>,
     pub(crate) ai_rx: Receiver<AiResult>,
     pub(crate) ai_cancel: Option<AiCancel>,
@@ -550,6 +560,7 @@ impl FractalOdysseyApp {
 
         let (ai_tx, ai_rx) = channel::<AiResult>();
         let (ai_lab_probe_tx, ai_lab_probe_rx) = channel();
+        let (ai_preview_tx, ai_preview_rx) = channel::<AiPreviewRequest>();
         let (thumb_decode_tx, thumb_decode_rx) = spawn_thumb_decoder();
         let worlds_cache = worlds::all_worlds();
         let now = Instant::now();
@@ -633,6 +644,7 @@ impl FractalOdysseyApp {
             gallery_filter_custom: false,
             gallery_search: String::new(),
             gallery_tex: HashMap::new(),
+            ai_preview_tex: HashMap::new(),
             gallery_failed: HashSet::new(),
             gallery_errors: HashMap::new(),
             thumb_requested: HashSet::new(),
@@ -675,6 +687,9 @@ impl FractalOdysseyApp {
             ai_lab_probe_tx,
             ai_lab_probe_rx,
             ai_lab_progress_rx: None,
+            ai_preview_tx,
+            ai_preview_rx,
+            ai_preview_done: Vec::new(),
             ai_tx,
             ai_rx,
             ai_cancel: None,
@@ -897,6 +912,7 @@ impl FractalOdysseyApp {
         let scene = ScenePreset::default();
         let (ai_tx, ai_rx) = channel::<AiResult>();
         let (probe_tx, probe_rx) = channel();
+        let (preview_tx, preview_rx) = channel::<AiPreviewRequest>();
         let (thumb_decode_tx, _thumb_job_rx) = channel::<(String, PathBuf)>();
         let (_thumb_done_tx, thumb_decode_rx) = channel::<ThumbDecodeResult>();
         let (_ffmpeg_tx, ffmpeg_rx) = channel();
@@ -982,6 +998,7 @@ impl FractalOdysseyApp {
             gallery_filter_custom: false,
             gallery_search: String::new(),
             gallery_tex: HashMap::new(),
+            ai_preview_tex: HashMap::new(),
             gallery_failed: HashSet::new(),
             gallery_errors: HashMap::new(),
             thumb_requested: HashSet::new(),
@@ -1016,6 +1033,9 @@ impl FractalOdysseyApp {
             ai_lab_probe_tx: probe_tx,
             ai_lab_probe_rx: probe_rx,
             ai_lab_progress_rx: None,
+            ai_preview_tx: preview_tx,
+            ai_preview_rx: preview_rx,
+            ai_preview_done: Vec::new(),
             ai_tx,
             ai_rx,
             ai_cancel: None,

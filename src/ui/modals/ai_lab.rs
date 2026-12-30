@@ -9,6 +9,27 @@ use crate::ui::*;
 use eframe::egui;
 use egui::{Align2, Color32, Id, RichText};
 
+fn probe_image_cell(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, label: &str) {
+    if let Some(tex) = tex {
+        ui.add(egui::Image::new((tex.id(), egui::vec2(128.0, 128.0))));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(128.0, 128.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgb(24, 20, 42),
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            egui::FontId::new(11.0, egui::FontFamily::Proportional),
+            C_DIM,
+        );
+    }
+}
+
 impl FractalOdysseyApp {
     pub(crate) fn ai_lab_modal_ui(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
@@ -38,6 +59,42 @@ impl FractalOdysseyApp {
         let mut act_compile = false;
         let mut slider_changed = false;
         let mut genome_changed = false;
+
+        // Upload cached 128x128 probe images for the active and proposed specs.
+        let current_preview_key = self
+            .scene
+            .ai_fractal
+            .as_ref()
+            .map(crate::ai_fractal::probe::preview_key);
+        let proposed_preview_key = self
+            .ai_lab
+            .pending_spec
+            .as_ref()
+            .map(crate::ai_fractal::probe::preview_key);
+        let mut new_preview_tex = Vec::new();
+        for key in [current_preview_key, proposed_preview_key]
+            .into_iter()
+            .flatten()
+        {
+            if self.ai_preview_tex.contains_key(&key) {
+                continue;
+            }
+            if let Some(preview) = self.ai_lab.probe_preview(key).cloned() {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [preview.width as usize, preview.height as usize],
+                    &preview.rgba,
+                );
+                let handle = ctx.load_texture(
+                    format!("ai-probe-{key}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                new_preview_tex.push((key, handle));
+            }
+        }
+        for (key, handle) in new_preview_tex {
+            self.ai_preview_tex.insert(key, handle);
+        }
 
         egui::Window::new(
             RichText::new("AI Fractal Lab · invent new geometries")
@@ -472,12 +529,27 @@ impl FractalOdysseyApp {
                     // ------------------------------------- candidate comparison
                     if let Some(proposed) = self.ai_lab.pending_spec.clone() {
                         section(ui, "CURRENT vs PROPOSED");
+                        let current_tex = current_preview_key
+                            .and_then(|k| self.ai_preview_tex.get(&k))
+                            .or_else(|| self.gallery_tex.get(&self.active_world_id))
+                            .or_else(|| self.gallery_tex.get(&self.scene.id))
+                            .cloned();
+                        let proposed_tex = proposed_preview_key
+                            .and_then(|k| self.ai_preview_tex.get(&k))
+                            .cloned();
                         egui::Grid::new("ai_lab_compare")
                             .num_columns(2)
                             .spacing([14.0, 4.0])
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Current").strong().color(C_CYAN));
                                 ui.label(RichText::new("Proposed").strong().color(C_GOLD));
+                                ui.end_row();
+                                ui.horizontal(|ui| {
+                                    probe_image_cell(ui, current_tex.as_ref(), "No probe image");
+                                });
+                                ui.horizontal(|ui| {
+                                    probe_image_cell(ui, proposed_tex.as_ref(), "Probe pending");
+                                });
                                 ui.end_row();
                                 let current_name = self
                                     .scene
@@ -501,6 +573,10 @@ impl FractalOdysseyApp {
                                 ui.label(truncate_text(&proposed.description, 60));
                                 ui.end_row();
                             });
+                        dim(
+                            ui,
+                            "128×128 GPU probe images. The active viewport changes only after you apply.",
+                        );
                         ui.horizontal(|ui| {
                             if ui
                                 .add(

@@ -125,7 +125,17 @@ pub(crate) fn tick_ai_modals(app: &mut FractalOdysseyApp, ctx: &egui::Context) {
                 saved[1].tags.push("demo".into());
             }
             app.ai_lab.saved_specs = saved;
+            if let Some(first) = builtin.first() {
+                let key = crate::ai_fractal::probe::preview_key(first);
+                app.ai_lab
+                    .store_probe_preview(key, crate::ai_fractal::probe::sample_preview(1));
+            }
             app.ai_lab.pending_spec = builtin.get(1).cloned();
+            if let Some(pending) = builtin.get(1) {
+                let key = crate::ai_fractal::probe::preview_key(pending);
+                app.ai_lab
+                    .store_probe_preview(key, crate::ai_fractal::probe::sample_preview(2));
+            }
             app.ai_lab.batch_results = builtin.iter().take(3).cloned().collect();
             app.ai_lab.failed_attempts = vec!["Only 2.0% of rays hit geometry".into()];
             app.ai_lab.progress = crate::ai_fractal::GenerationProgress::Failed(
